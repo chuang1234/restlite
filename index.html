@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RestLite · 轻量 API 调试工具</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-top">
+          <div class="side-title row-between">
+            <span>环境</span>
+            <span class="side-title-actions">
+              <button id="open-search" class="btn-link side-search-link" type="button" title="搜索历史记录、收藏夹与已保存（Ctrl+K）">
+                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.5 10.5L14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                <span>搜索</span>
+              </button>
+              <button id="open-envs" class="btn-link" type="button">管理</button>
+            </span>
+          </div>
+          <select id="env-select" class="env-select" title="切换当前环境（请求里的 {{变量}} 从当前环境取值）"></select>
+        </div>
+        <div class="side-tabs" role="tablist" aria-label="侧边栏内容">
+          <button id="side-tab-saved" class="side-tab active" role="tab" aria-selected="true" data-side-tab="saved" type="button">
+            <span>已保存</span><span id="saved-count" class="side-tab-count">0</span>
+          </button>
+          <button id="side-tab-favorites" class="side-tab" role="tab" aria-selected="false" data-side-tab="favorites" type="button">
+            <span>收藏夹</span><span id="fav-count" class="side-tab-count">0</span>
+          </button>
+          <button id="side-tab-history" class="side-tab" role="tab" aria-selected="false" data-side-tab="history" type="button">
+            <span>历史</span><span id="history-count" class="side-tab-count">0</span>
+          </button>
+        </div>
+        <div class="side-panes">
+          <section id="pane-saved" class="side-pane active" role="tabpanel">
+            <div class="pane-toolbar">
+              <span>按文件夹分组</span>
+              <span class="pane-actions">
+                <button id="saved-collapse-all" class="btn-link pane-link" type="button">全部收起</button>
+                <button id="add-folder" class="btn-link pane-link" type="button">＋ 文件夹</button>
+              </span>
+            </div>
+            <div class="pane-scroll" id="saved-scroll">
+              <div id="archive-list" class="saved-tree"></div>
+            </div>
+          </section>
+          <section id="pane-favorites" class="side-pane" role="tabpanel">
+            <div class="pane-toolbar">
+              <span>收藏的请求</span>
+              <span class="pane-hint">悬停可移出收藏</span>
+            </div>
+            <div class="pane-scroll">
+              <ul id="fav-list" class="side-list"></ul>
+            </div>
+          </section>
+          <section id="pane-history" class="side-pane" role="tabpanel">
+            <div class="pane-toolbar">
+              <span>最近请求</span>
+              <button id="clear-history" class="btn-link pane-link danger-link" type="button">清空</button>
+            </div>
+            <div class="pane-scroll">
+              <ul id="history-list" class="side-list"></ul>
+            </div>
+          </section>
+        </div>
+        <div class="sidebar-footer">
+          <button id="open-batch" class="side-action" type="button" title="批量运行已保存请求（顺序运行 / 参数文件批量）">批量运行</button>
+          <button id="open-tools" class="side-action" type="button" title="curl 导入、备份导出与恢复">导入 / 导出</button>
+          <button id="open-help" class="side-action" type="button" title="查看使用说明与快捷键（F1）">使用说明</button>
+          <button id="open-settings" class="side-action" type="button" title="超时、重定向、代理与证书设置">设置</button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <div id="request-tabs" class="request-tabs">
+          <div id="tab-list" class="tab-list"></div>
+          <button id="add-tab" class="tab-add" type="button" title="新建标签页（Ctrl+T）" aria-label="新建标签页"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+        </div>
+        <div class="request-bar">
+          <div class="request-line">
+            <select id="mode-select" class="mode-select" title="请求协议模式">
+              <option value="http">HTTP</option>
+              <option value="ws">WebSocket</option>
+              <option value="sse">SSE</option>
+            </select>
+            <select id="method" class="method-select">
+              <option>GET</option>
+              <option>POST</option>
+              <option>PUT</option>
+              <option>DELETE</option>
+              <option>PATCH</option>
+              <option>HEAD</option>
+              <option>OPTIONS</option>
+            </select>
+            <input id="url" class="url-input" type="text" placeholder="https://api.example.com/endpoint" />
+          </div>
+          <div class="request-actions">
+            <button id="auth-btn" class="btn-default" title="快速设置 Authorization 请求头">鉴权</button>
+            <button id="copy-input" class="btn-default" title="复制请求体（无请求体时复制参数/请求头）">复制入参</button>
+            <button id="send" class="btn-primary">发送</button>
+            <button id="save" class="btn-default">保存</button>
+            <button id="fav-toggle" class="btn-default">☆ 收藏</button>
+          </div>
+        </div>
+
+        <div id="editor-section" class="editor-section">
+          <div class="editor-tabs">
+            <button data-tab="params" class="active">参数</button>
+            <button data-tab="headers">请求头</button>
+            <button data-tab="body">请求体</button>
+            <button data-tab="assert">断言</button>
+            <button data-tab="script">前置脚本</button>
+          </div>
+
+          <section id="panel-params" class="editor-panel">
+            <div id="params-rows" class="kv-container"></div>
+            <button id="add-param" class="btn-add-kv" type="button">＋ 新增参数</button>
+          </section>
+          <section id="panel-headers" class="editor-panel hidden">
+            <div id="headers-rows" class="kv-container"></div>
+            <button id="add-header" class="btn-add-kv" type="button">＋ 新增请求头</button>
+          </section>
+          <section id="panel-body" class="editor-panel hidden">
+            <div class="body-toolbar">
+              <select id="body-type" class="body-type-select">
+                <option value="raw">raw</option>
+                <option value="json">json</option>
+                <option value="text">text</option>
+                <option value="form-data">form-data</option>
+              </select>
+              <button id="format-json" class="btn-chip" type="button" title="格式化请求体 JSON">格式化 JSON</button>
+            </div>
+            <div class="body-editor">
+              <pre id="body-highlight" class="body-highlight" aria-hidden="true"></pre>
+              <textarea id="body-input" class="body-input" placeholder="请求体内容" spellcheck="false" wrap="soft"></textarea>
+            </div>
+            <div id="form-editor" class="form-editor hidden">
+              <div id="form-rows" class="kv-container"></div>
+              <button id="add-form-field" class="btn-add-kv" type="button">＋ 新增字段</button>
+              <p class="form-hint">选择文件后会以真正的 multipart/form-data 上传；文件内容随请求发送。</p>
+            </div>
+          </section>
+          <section id="panel-assert" class="editor-panel hidden">
+            <div id="assert-rows" class="assert-list"></div>
+            <button id="add-assert" class="btn-add-kv" type="button">＋ 新增断言</button>
+            <p class="form-hint">发送请求后自动校验；批量运行时断言失败的请求会被标记为失败。</p>
+          </section>
+          <section id="panel-script" class="editor-panel hidden">
+            <div class="script-toolbar">
+              <span class="script-vars-label">动态变量</span>
+              <button class="btn-chip script-var-chip" type="button" data-var="{{$timestamp}}">{{$timestamp}}</button>
+              <button class="btn-chip script-var-chip" type="button" data-var="{{$timestampMs}}">{{$timestampMs}}</button>
+              <button class="btn-chip script-var-chip" type="button" data-var="{{$isoDateTime}}">{{$isoDateTime}}</button>
+              <button class="btn-chip script-var-chip" type="button" data-var="{{$uuid}}">{{$uuid}}</button>
+              <button class="btn-chip script-var-chip" type="button" data-var="{{$randomInt}}">{{$randomInt}}</button>
+              <button class="btn-chip script-var-chip" type="button" data-var="{{$randomString}}">{{$randomString}}</button>
+            </div>
+            <textarea id="pre-script" class="script-input" spellcheck="false" placeholder="// 发送前执行（支持 await）&#10;// request.method / request.url / request.body / request.headers&#10;// request.setHeader('X-Token', env.get('token'))&#10;// env.set('sign', 'abc'); log('已签名')"></textarea>
+            <p class="form-hint">可用对象：<code>request</code>（method、url、body、headers、setHeader、removeHeader）、<code>env</code>（get、set，读写当前环境变量）、<code>log</code>；脚本也可直接 <code>return { url, method, headers, body }</code> 覆盖请求。动态变量在地址、参数、请求头、请求体中都会自动求值，例如 <code>{{$timestamp}}</code>、<code>{{$uuid}}</code>。</p>
+          </section>
+        </div>
+
+        <div id="v-splitter" class="v-splitter" role="separator" aria-orientation="horizontal" tabindex="0" title="上下拖动调整请求区与响应区高度（双击重置）">
+          <span class="v-splitter-grip"></span>
+        </div>
+
+        <section class="response">
+          <div class="response-meta">
+            <div class="response-info">
+              <span id="resp-status" class="status-badge">未发送</span>
+              <span id="resp-time" class="resp-time"></span>
+              <span id="assert-badge" class="assert-badge hidden"></span>
+              <span id="extract-info" class="extract-info"></span>
+            </div>
+            <div class="response-actions">
+              <a id="download-resp" class="btn-chip hidden" href="#" download="response.bin" title="把二进制响应保存为文件">下载响应文件</a>
+              <button id="extract-btn" class="btn-chip" type="button" title="配置从响应中提取变量并写入当前环境">提取变量</button>
+              <button id="save-example" class="btn-chip" type="button" title="把当前响应保存为响应示例，便于对比或留档">存为示例</button>
+              <button id="open-examples" class="btn-chip" type="button" title="查看已保存的响应示例">示例库</button>
+              <button id="diff-resp" class="btn-chip" type="button" title="对比当前响应、响应示例或历史响应">对比</button>
+              <button id="copy-output" class="btn-chip" type="button" title="复制响应体内容">复制出参</button>
+            </div>
+          </div>
+          <div class="response-tabs">
+            <button data-rtab="body" class="active">响应体</button>
+            <button data-rtab="headers">响应头</button>
+            <button data-rtab="asserts">断言</button>
+          </div>
+          <div id="resp-body-wrap" class="resp-body-wrap">
+            <pre id="resp-body" class="resp-body"></pre>
+            <div id="resp-binary" class="resp-binary hidden"></div>
+          </div>
+          <div id="resp-headers" class="resp-headers hidden"></div>
+          <div id="resp-asserts" class="resp-asserts hidden"></div>
+          <div id="conn-messages" class="conn-messages hidden"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="modal-root" class="modal-root hidden"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

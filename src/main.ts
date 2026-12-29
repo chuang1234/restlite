@@ -92,7 +92,7 @@ interface AppSettings {
   acceptInvalidCerts: boolean
 }
 
-const APP_VERSION = '0.1.0'
+const APP_VERSION = '1.0.2'
 let updateInFlight = false
 
 async function checkForUpdates(manual = false) {

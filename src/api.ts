@@ -41,6 +41,13 @@ export interface HistoryEntry {
   duration_ms: number
   snapshot: string
   created_at: number
+  response_saved?: boolean
+  response_status_text?: string
+  response_headers?: string
+  response_body?: string
+  response_is_binary?: boolean
+  response_content_type?: string
+  response_body_size?: number
 }
 
 export interface HistoryResponse {
@@ -147,6 +154,12 @@ export interface HistoryImportEntry {
   duration_ms?: number
   snapshot?: string
   created_at?: number
+  response_status_text?: string
+  response_headers?: string
+  response_body?: string
+  response_is_binary?: boolean
+  response_content_type?: string
+  response_body_size?: number
 }
 
 export interface CookieItem {

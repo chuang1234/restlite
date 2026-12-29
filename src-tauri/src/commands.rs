@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::AppState;
+use rusqlite::Connection;
 
 // ---------- 数据结构 ----------
 
@@ -47,6 +48,20 @@ pub struct HistoryEntry {
     pub duration_ms: i64,
     pub snapshot: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub response_saved: bool,
+    #[serde(default)]
+    pub response_status_text: String,
+    #[serde(default)]
+    pub response_headers: String,
+    #[serde(default)]
+    pub response_body: String,
+    #[serde(default)]
+    pub response_is_binary: bool,
+    #[serde(default)]
+    pub response_content_type: String,
+    #[serde(default)]
+    pub response_body_size: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -414,7 +429,7 @@ pub fn list_history(
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let limit = limit.unwrap_or(200);
     let mut stmt = conn
-        .prepare("SELECT id, method, url, status_code, duration_ms, snapshot, created_at FROM history ORDER BY created_at DESC LIMIT ?1")
+        .prepare("SELECT id, method, url, status_code, duration_ms, snapshot, created_at, response_saved, response_status_text, response_headers, response_body, response_is_binary, response_content_type, response_body_size FROM history ORDER BY created_at DESC LIMIT ?1")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([limit], |row| {
@@ -426,6 +441,13 @@ pub fn list_history(
                 duration_ms: row.get(4)?,
                 snapshot: row.get(5)?,
                 created_at: row.get(6)?,
+                response_saved: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                response_status_text: row.get(8).unwrap_or_default(),
+                response_headers: row.get(9).unwrap_or_default(),
+                response_body: row.get(10).unwrap_or_default(),
+                response_is_binary: row.get::<_, i64>(11).unwrap_or(0) != 0,
+                response_content_type: row.get(12).unwrap_or_default(),
+                response_body_size: row.get(13).unwrap_or(0),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -446,7 +468,8 @@ pub fn get_history_response(
     if let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let saved: i64 = row.get(10).unwrap_or(0);
         let status_code: Option<i64> = row.get(1).unwrap_or(None);
-        if saved == 0 || status_code.is_none() {
+        // 未保存过输出的旧记录才返回 None；失败/取消记录已把错误信息写入输出字段，同样回读。
+        if saved == 0 {
             return Ok(None);
         }
         let headers_json: String = row.get(3).unwrap_or_else(|_| "[]".to_string());
@@ -588,6 +611,18 @@ pub struct HistoryImport {
     pub snapshot: String,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
+    pub response_status_text: String,
+    #[serde(default)]
+    pub response_headers: String,
+    #[serde(default)]
+    pub response_body: String,
+    #[serde(default)]
+    pub response_is_binary: bool,
+    #[serde(default)]
+    pub response_content_type: String,
+    #[serde(default)]
+    pub response_body_size: i64,
 }
 
 #[tauri::command]
@@ -600,19 +635,31 @@ pub fn import_history(
     let mut count = 0usize;
     {
         let mut stmt = tx
-            .prepare("INSERT INTO history (method, url, status_code, duration_ms, snapshot, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+            .prepare("INSERT INTO history (method, url, status_code, duration_ms, snapshot, response_status_text, response_headers, response_body, response_is_binary, response_content_type, response_body_size, response_saved, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")
             .map_err(|e| e.to_string())?;
         for e in entries {
             if e.method.trim().is_empty() || e.url.trim().is_empty() {
                 continue;
             }
             let created = if e.created_at > 0 { e.created_at } else { now_millis() };
+            let has_output = !e.response_status_text.is_empty()
+                || !e.response_headers.is_empty()
+                || !e.response_body.is_empty()
+                || e.response_body_size > 0;
+            let response_saved = if has_output { 1i64 } else { 0i64 };
             stmt.execute((
                 if e.method.trim().is_empty() { "GET".to_string() } else { e.method.trim().to_uppercase() },
                 e.url.trim(),
                 e.status_code,
                 e.duration_ms,
                 if e.snapshot.is_empty() { "{}".to_string() } else { e.snapshot },
+                e.response_status_text,
+                if e.response_headers.is_empty() { "[]".to_string() } else { e.response_headers },
+                e.response_body,
+                e.response_is_binary as i64,
+                e.response_content_type,
+                e.response_body_size,
+                response_saved,
                 created,
             ))
             .map_err(|err| err.to_string())?;
@@ -934,6 +981,43 @@ fn history_snapshot(input: &SendRequestInput) -> String {
     serde_json::to_string(&clone).unwrap_or_default()
 }
 
+/// 统一写入一条历史快照：同时保存本次请求的完整输入快照与输出快照。
+/// 成功时输出为真实响应；失败/取消时输出为错误信息（status 为 NULL）。
+#[allow(clippy::too_many_arguments)]
+fn record_history(
+    conn: &Connection,
+    input: &SendRequestInput,
+    final_url: &str,
+    status: Option<i64>,
+    status_text: &str,
+    headers_json: &str,
+    body: &str,
+    is_binary: bool,
+    content_type: &str,
+    body_size: i64,
+    duration_ms: i64,
+) {
+    let snapshot = history_snapshot(input);
+    let _ = conn.execute(
+        "INSERT INTO history (method, url, status_code, duration_ms, snapshot, response_status_text, response_headers, response_body, response_is_binary, response_content_type, response_body_size, response_saved, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        (
+            input.method.to_uppercase(),
+            final_url,
+            status,
+            duration_ms,
+            snapshot,
+            status_text,
+            headers_json,
+            body,
+            is_binary as i64,
+            content_type,
+            body_size,
+            1i64,
+            now_millis(),
+        ),
+    );
+}
+
 #[tauri::command]
 pub fn cancel_request(state: State<'_, AppState>, request_id: u64) -> Result<bool, String> {
     let map = state.cancels.lock().map_err(|e| e.to_string())?;
@@ -989,204 +1073,228 @@ async fn send_request_inner(
     input: &SendRequestInput,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpResponse, String> {
-    let opts = input.options.clone().unwrap_or(RequestOptions {
-        timeout_secs: None,
-        follow_redirects: None,
-        proxy: None,
-        accept_invalid_certs: None,
-    });
-    let timeout_secs = opts.timeout_secs.unwrap_or(30).clamp(1, 600);
-    let follow = opts.follow_redirects.unwrap_or(true);
-    let mut cb = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy) = opts
-        .proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let p = reqwest::Proxy::all(proxy).map_err(|e| format!("代理地址无效：{}", e))?;
-        cb = cb.proxy(p);
-    }
-    if opts.accept_invalid_certs.unwrap_or(false) {
-        cb = cb.danger_accept_invalid_certs(true);
-    }
-    let client = cb.build().map_err(|e| e.to_string())?;
-
-    let mut method = reqwest::Method::from_bytes(input.method.to_uppercase().as_bytes())
-        .map_err(|e| e.to_string())?;
-    let start_url =
-        reqwest::Url::parse(&input.url).map_err(|e| format!("请求地址无效：{}", e))?;
-
-    let is_multipart = input.body_type == "form-data";
-    let manual_keys: std::collections::HashSet<String> = input
-        .headers
-        .iter()
-        .map(|(k, _)| k.to_lowercase())
-        .collect();
-
-    // 组装请求头（multipart 时跳过手动 Content-Type，让边界自动生成）
-    let mut headers: Vec<(String, String)> = input
-        .headers
-        .iter()
-        .filter(|(k, _)| !(is_multipart && k.eq_ignore_ascii_case("content-type")))
-        .cloned()
-        .collect();
-
-    let mut body_bytes: Option<Vec<u8>> = None;
-    if is_multipart {
-        let fields = input.form_data.clone().unwrap_or_default();
-        let (bytes, boundary) = build_multipart(&fields, now_millis())?;
-        headers.push((
-            "Content-Type".to_string(),
-            format!("multipart/form-data; boundary={}", boundary),
-        ));
-        body_bytes = Some(bytes);
-    } else {
-        let has_body = input.body.as_deref().map(|b| !b.is_empty()).unwrap_or(false);
-        if has_body {
-            if let Some(ct) = default_content_type(&input.body_type) {
-                if !manual_keys.contains("content-type") {
-                    headers.push(("Content-Type".to_string(), ct.to_string()));
-                }
-            }
-            body_bytes = input.body.clone().map(|b| b.into_bytes());
-        }
-    }
-    let manual_cookie = manual_keys.contains("cookie");
-
     let start = Instant::now();
-    let mut url = start_url;
-    let mut hops = 0usize;
-    let resp = loop {
-        if is_cancelled(&cancel) {
-            return Err("请求已取消".into());
+
+    // 核心发送流程：成功返回响应与最终地址，失败返回错误信息。
+    let core: Result<(HttpResponse, String), String> = async {
+        let opts = input.options.clone().unwrap_or(RequestOptions {
+            timeout_secs: None,
+            follow_redirects: None,
+            proxy: None,
+            accept_invalid_certs: None,
+        });
+        let timeout_secs = opts.timeout_secs.unwrap_or(30).clamp(1, 600);
+        let follow = opts.follow_redirects.unwrap_or(true);
+        let mut cb = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = opts
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = reqwest::Proxy::all(proxy).map_err(|e| format!("代理地址无效：{}", e))?;
+            cb = cb.proxy(p);
         }
-        let mut req = client.request(method.clone(), url.clone());
-        for (k, v) in &headers {
-            req = req.header(k, v);
+        if opts.accept_invalid_certs.unwrap_or(false) {
+            cb = cb.danger_accept_invalid_certs(true);
         }
-        if !manual_cookie {
-            if let Some(host) = url.host_str() {
-                if let Some(cookie) = cookie_header_for(state, host) {
-                    req = req.header("Cookie", cookie);
+        let client = cb.build().map_err(|e| e.to_string())?;
+
+        let mut method = reqwest::Method::from_bytes(input.method.to_uppercase().as_bytes())
+            .map_err(|e| e.to_string())?;
+        let start_url =
+            reqwest::Url::parse(&input.url).map_err(|e| format!("请求地址无效：{}", e))?;
+
+        let is_multipart = input.body_type == "form-data";
+        let manual_keys: std::collections::HashSet<String> = input
+            .headers
+            .iter()
+            .map(|(k, _)| k.to_lowercase())
+            .collect();
+
+        // 组装请求头（multipart 时跳过手动 Content-Type，让边界自动生成）
+        let mut headers: Vec<(String, String)> = input
+            .headers
+            .iter()
+            .filter(|(k, _)| !(is_multipart && k.eq_ignore_ascii_case("content-type")))
+            .cloned()
+            .collect();
+
+        let mut body_bytes: Option<Vec<u8>> = None;
+        if is_multipart {
+            let fields = input.form_data.clone().unwrap_or_default();
+            let (bytes, boundary) = build_multipart(&fields, now_millis())?;
+            headers.push((
+                "Content-Type".to_string(),
+                format!("multipart/form-data; boundary={}", boundary),
+            ));
+            body_bytes = Some(bytes);
+        } else {
+            let has_body = input.body.as_deref().map(|b| !b.is_empty()).unwrap_or(false);
+            if has_body {
+                if let Some(ct) = default_content_type(&input.body_type) {
+                    if !manual_keys.contains("content-type") {
+                        headers.push(("Content-Type".to_string(), ct.to_string()));
+                    }
                 }
+                body_bytes = input.body.clone().map(|b| b.into_bytes());
             }
         }
-        if let Some(b) = &body_bytes {
-            req = req.body(b.clone());
-        }
-        let resp = tokio::select! {
-            r = req.send() => r.map_err(|e| e.to_string())?,
+        let manual_cookie = manual_keys.contains("cookie");
+
+        let mut url = start_url;
+        let mut hops = 0usize;
+        let resp = loop {
+            if is_cancelled(&cancel) {
+                return Err("请求已取消".into());
+            }
+            let mut req = client.request(method.clone(), url.clone());
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            if !manual_cookie {
+                if let Some(host) = url.host_str() {
+                    if let Some(cookie) = cookie_header_for(state, host) {
+                        req = req.header("Cookie", cookie);
+                    }
+                }
+            }
+            if let Some(b) = &body_bytes {
+                req = req.body(b.clone());
+            }
+            let resp = tokio::select! {
+                r = req.send() => r.map_err(|e| e.to_string())?,
+                _ = wait_cancelled(cancel.clone()) => return Err("请求已取消".into()),
+            };
+            if let Some(host) = url.host_str() {
+                for v in resp.headers().get_all("set-cookie").iter() {
+                    if let Ok(s) = v.to_str() {
+                        store_set_cookie(state, host, s);
+                    }
+                }
+            }
+            if follow && resp.status().is_redirection() && hops < 10 {
+                if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                    let next = url
+                        .join(loc)
+                        .map_err(|e| format!("重定向地址无效：{}", e))?;
+                    let code = resp.status().as_u16();
+                    if code == 303
+                        || ((code == 301 || code == 302)
+                            && method != reqwest::Method::GET
+                            && method != reqwest::Method::HEAD)
+                    {
+                        method = reqwest::Method::GET;
+                        body_bytes = None;
+                        headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("content-type")
+                                && !k.eq_ignore_ascii_case("content-length")
+                        });
+                    }
+                    url = next;
+                    hops += 1;
+                    continue;
+                }
+            }
+            break resp;
+        };
+
+        let status = resp.status().as_u16();
+        let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
+        let headers_out = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    v.to_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = tokio::select! {
+            r = resp.bytes() => r.map_err(|e| e.to_string())?,
             _ = wait_cancelled(cancel.clone()) => return Err("请求已取消".into()),
         };
-        if let Some(host) = url.host_str() {
-            for v in resp.headers().get_all("set-cookie").iter() {
-                if let Ok(s) = v.to_str() {
-                    store_set_cookie(state, host, s);
-                }
-            }
-        }
-        if follow && resp.status().is_redirection() && hops < 10 {
-            if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                let next = url
-                    .join(loc)
-                    .map_err(|e| format!("重定向地址无效：{}", e))?;
-                let code = resp.status().as_u16();
-                if code == 303
-                    || ((code == 301 || code == 302)
-                        && method != reqwest::Method::GET
-                        && method != reqwest::Method::HEAD)
-                {
-                    method = reqwest::Method::GET;
-                    body_bytes = None;
-                    headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("content-type")
-                            && !k.eq_ignore_ascii_case("content-length")
-                    });
-                }
-                url = next;
-                hops += 1;
-                continue;
-            }
-        }
-        break resp;
-    };
-
-    let status = resp.status().as_u16();
-    let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
-    let headers_out = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.to_string(),
-                v.to_str().unwrap_or("").to_string(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let bytes = tokio::select! {
-        r = resp.bytes() => r.map_err(|e| e.to_string())?,
-        _ = wait_cancelled(cancel.clone()) => return Err("请求已取消".into()),
-    };
-    let duration_ms = start.elapsed().as_millis() as i64;
-    let body_size = bytes.len();
-    let is_binary = !is_textual_response(&content_type, &bytes);
-    let body = if is_binary {
-        base64_encode(&bytes)
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-
-    // 写入历史记录（失败不影响本次响应）
-    if let Ok(conn) = state.conn.lock() {
-        let snapshot = history_snapshot(input);
-        let final_url = url.as_str();
-        let headers_json = serde_json::to_string(&headers_out).unwrap_or_else(|_| "[]".to_string());
-        // 文本响应保留最多 50 万字符用于历史回看与对比；二进制只记录元信息
-        let stored_body: String = if is_binary {
-            String::new()
+        let duration_ms = start.elapsed().as_millis() as i64;
+        let body_size = bytes.len();
+        let is_binary = !is_textual_response(&content_type, &bytes);
+        let body = if is_binary {
+            base64_encode(&bytes)
         } else {
-            body.chars().take(500_000).collect()
+            String::from_utf8_lossy(&bytes).into_owned()
         };
-        let _ = conn.execute(
-            "INSERT INTO history (method, url, status_code, duration_ms, snapshot, response_status_text, response_headers, response_body, response_is_binary, response_content_type, response_body_size, response_saved, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            (
-                &input.method,
-                final_url,
-                status as i64,
+        let final_url = url.to_string();
+
+        Ok((
+            HttpResponse {
+                status,
+                status_text,
+                headers: headers_out,
+                body,
+                is_binary,
+                content_type,
+                body_size,
                 duration_ms,
-                snapshot,
-                &status_text,
-                headers_json,
-                stored_body,
-                is_binary as i64,
-                &content_type,
-                body_size as i64,
-                1i64,
-                now_millis(),
-            ),
-        );
+            },
+            final_url,
+        ))
+    }
+    .await;
+
+    // 统一写入历史快照：成功保存响应快照，失败保存错误信息作为输出快照。
+    if let Ok(conn) = state.conn.lock() {
+        match &core {
+            Ok((resp, final_url)) => {
+                let headers_json =
+                    serde_json::to_string(&resp.headers).unwrap_or_else(|_| "[]".to_string());
+                let stored_body: String = if resp.is_binary {
+                    String::new()
+                } else {
+                    resp.body.chars().take(500_000).collect()
+                };
+                record_history(
+                    &conn,
+                    input,
+                    final_url,
+                    Some(resp.status as i64),
+                    &resp.status_text,
+                    &headers_json,
+                    &stored_body,
+                    resp.is_binary,
+                    &resp.content_type,
+                    resp.body_size as i64,
+                    resp.duration_ms,
+                );
+            }
+            Err(msg) => {
+                record_history(
+                    &conn,
+                    input,
+                    &input.url,
+                    None,
+                    "请求失败",
+                    "[]",
+                    msg,
+                    false,
+                    "",
+                    0,
+                    start.elapsed().as_millis() as i64,
+                );
+            }
+        }
     }
 
-    Ok(HttpResponse {
-        status,
-        status_text,
-        headers: headers_out,
-        body,
-        is_binary,
-        content_type,
-        body_size,
-        duration_ms,
-    })
-}/// 根据请求体类型推导默认的 Content-Type；未知类型返回 None（不主动设置）。
+    core.map(|(resp, _)| resp)
+}
+/// 根据请求体类型推导默认的 Content-Type；未知类型返回 None（不主动设置）。
 fn default_content_type(body_type: &str) -> Option<&'static str> {
     match body_type {
         "json" => Some("application/json"),

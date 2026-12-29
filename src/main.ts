@@ -75,6 +75,7 @@ interface RequestTab {
   extractSummary: string
   connState: ConnState
   messages: ConnMessage[]
+  options?: RequestOptions
 }
 
 interface EnvVar {
@@ -1574,9 +1575,11 @@ function renderHistory() {
     const sub = document.createElement('span')
     sub.className = 'side-item-sub'
     const status = document.createElement('span')
-    const bad = item.status_code != null && item.status_code >= 400
+    const isFailed = item.status_code == null && item.response_saved === true
+    const bad = item.status_code != null ? item.status_code >= 400 : isFailed
     status.className = `history-status ${bad ? 'status-bad' : 'status-ok'}`
-    status.textContent = item.status_code != null ? String(item.status_code) : '-'
+    status.textContent =
+      item.status_code != null ? String(item.status_code) : isFailed ? '失败' : '-'
     const time = document.createElement('span')
     time.textContent = fmtTime(item.created_at)
     sub.append(status, time)
@@ -2290,6 +2293,7 @@ async function loadFromHistory(entry: HistoryEntry) {
     body?: string
     body_type?: string
     form_data?: FormField[]
+    options?: RequestOptions
   } = {}
   try {
     snapshot = JSON.parse(entry.snapshot)
@@ -2315,6 +2319,7 @@ async function loadFromHistory(entry: HistoryEntry) {
   tab.assertResults = null
   tab.extractSummary = ''
   tab.inFlightId = null
+  tab.options = snapshot.options ?? undefined
   let savedResp: HistoryResponse | null = null
   try {
     savedResp = await api.getHistoryResponse(entry.id)
@@ -2405,6 +2410,7 @@ interface PayloadSource {
   bodyType: string
   body: string
   formFields: FormField[]
+  options?: RequestOptions
 }
 
 function stripQueryHash(url: string): { base: string; hash: string } {
@@ -2523,7 +2529,7 @@ function buildRequestPayload(src: PayloadSource, extraVars?: Map<string, string>
     body,
     body_type: bodyType,
     form_data: formData,
-    options: settingsToOptions(),
+    options: src.options ?? settingsToOptions(),
   }
 }
 
@@ -2543,6 +2549,7 @@ function buildSourceFromDom(): PayloadSource | null {
     bodyType,
     body: ($('body-input') as HTMLTextAreaElement).value,
     formFields: bodyType === 'form-data' ? collectFormFields() : [],
+    options: activeTab().options,
   }
 }
 
@@ -2637,21 +2644,27 @@ async function onSend() {
   } catch (e) {
     const msg = String(e)
     const cancelled = /已取消/.test(msg)
-    tab.response = null
+    const failResp: HttpResponse = {
+      status: 0,
+      status_text: cancelled ? '已取消' : '请求失败',
+      headers: [],
+      body: cancelled ? '请求已取消' : `请求失败：${msg}`,
+      is_binary: false,
+      content_type: '',
+      body_size: 0,
+      duration_ms: 0,
+    }
+    tab.response = failResp
     tab.assertResults = null
     tab.extractSummary = ''
     if (tab.id === activeTabId) {
-      resetResponseView(cancelled ? '已取消' : '请求失败')
-      if (cancelled) {
-        ;($('resp-body') as HTMLPreElement).textContent = '请求已取消'
-        showToast('请求已取消', 'info')
-      } else {
-        ;($('resp-body') as HTMLPreElement).textContent = `请求失败：${msg}`
-        showToast(`请求失败：${msg}`, 'error')
-      }
+      renderResponse(failResp)
+      showToast(cancelled ? '请求已取消' : `请求失败：${msg}`, cancelled ? 'info' : 'error')
     } else {
       showToast(cancelled ? `「${deriveTabTitle(tab)}」已取消` : `「${deriveTabTitle(tab)}」请求失败`, cancelled ? 'info' : 'error')
     }
+    // 后端已把本次失败/取消请求的入参与错误信息写入历史快照，这里刷新列表以便回看。
+    await refreshHistory()
   } finally {
     tab.inFlightId = null
     if (tab.id === activeTabId) updateSendButton(tab)
@@ -2948,8 +2961,9 @@ function renderBinaryResponse(res: HttpResponse) {
 
 function renderResponse(res: HttpResponse) {
   const statusEl = $('resp-status')
-  statusEl.textContent = `${res.status} ${res.status_text}`
-  statusEl.className = `status-badge ${res.status < 300 ? 'ok' : res.status < 500 ? 'warn' : 'err'}`
+  const isFailed = res.status === 0
+  statusEl.textContent = isFailed ? (res.status_text || '请求失败') : `${res.status} ${res.status_text}`
+  statusEl.className = `status-badge ${isFailed ? 'err' : res.status < 300 ? 'ok' : res.status < 500 ? 'warn' : 'err'}`
   ;($('resp-time') as HTMLSpanElement).textContent = `耗时 ${res.duration_ms} ms · ${formatBytes(res.body_size)}`
 
   const pre = $('resp-body') as HTMLPreElement
@@ -7128,6 +7142,12 @@ async function buildBackup(): Promise<string> {
         duration_ms: h.duration_ms,
         snapshot: h.snapshot,
         created_at: h.created_at,
+        response_status_text: h.response_status_text ?? '',
+        response_headers: h.response_headers ?? '[]',
+        response_body: h.response_body ?? '',
+        response_is_binary: h.response_is_binary ?? false,
+        response_content_type: h.response_content_type ?? '',
+        response_body_size: h.response_body_size ?? 0,
       })),
       environments: loadEnvs(),
       active_env_id: getActiveEnvId(),
@@ -7208,6 +7228,12 @@ async function importBackup(raw: string): Promise<BackupRestoreResult> {
         snapshot:
           typeof h.snapshot === 'string' ? h.snapshot : JSON.stringify(h.snapshot ?? {}),
         created_at: Number(h.created_at) || 0,
+        response_status_text: typeof h.response_status_text === 'string' ? h.response_status_text : '',
+        response_headers: typeof h.response_headers === 'string' ? h.response_headers : '[]',
+        response_body: typeof h.response_body === 'string' ? h.response_body : '',
+        response_is_binary: !!h.response_is_binary,
+        response_content_type: typeof h.response_content_type === 'string' ? h.response_content_type : '',
+        response_body_size: Number(h.response_body_size) || 0,
       }))
     if (entries.length) historyCount = await api.importHistory(entries)
   }

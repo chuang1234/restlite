@@ -185,6 +185,29 @@ https://example.com/events?token={{token}}
 - 长连接鉴权一般把 Token 放在 URL 查询参数中；同域 Cookie 会按浏览器原生请求行为携带。
 - 连接消息不会写入 SQLite 历史记录，关闭标签页后清空。
 
+### 应用内更新
+
+- 应用启动后会检查 GitHub Release 上的更新清单；设置面板中也可点击「检查更新」手动触发。
+- 发现新版本后会弹窗展示新版本号和更新说明，用户确认后在应用内下载签名更新包，安装完成后自动重启。
+- 更新包使用 Tauri minisign 签名校验；公钥已写入 Tauri 配置，私钥保存在本机构建环境，不进入仓库。
+- 首次包含更新插件的版本需要手动安装一次；从该版本之后，后续新版本可通过应用内更新获取。
+
+`latest.json` 使用 Tauri 更新清单格式，示例如下：
+
+```json
+{
+  "version": "0.1.1",
+  "notes": "本次更新包含应用内更新与问题修复。",
+  "pub_date": "2026-12-29T16:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_0.1.1_x64_en-US.msi",
+      "signature": "<粘贴对应 .sig 文件的完整内容>"
+    }
+  }
+}
+```
+
 ## 快速开始
 
 应用内点击左下角「使用说明」或按 `F1` 可查看分组导航的操作指引。
@@ -232,6 +255,16 @@ npx tauri build
 ```powershell
 npx tauri build --bundles msi
 ```
+
+发布带更新签名的 Windows 安装包时，需要在构建环境中提供签名私钥路径：
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = "$HOME\.tauri\restlite.key"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+npx tauri build --bundles msi
+```
+
+构建完成后，除 MSI 安装包外会生成对应的 `.sig` 签名文件。发布 Release 时，需将安装包、`.sig` 与 `latest.json` 一并上传到 Latest Release；应用通过仓库配置中的清单地址读取新版本信息。
 
 后端检查可在 `src-tauri` 目录下执行：
 

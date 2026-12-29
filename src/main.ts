@@ -11,6 +11,8 @@ import {
   type SendRequestInput,
   type RequestOptions,
 } from './api'
+import { check as checkForUpdate } from '@tauri-apps/plugin-updater'
+import { relaunch } from '@tauri-apps/plugin-process'
 
 const $ = (id: string) => document.getElementById(id)!
 
@@ -88,6 +90,38 @@ interface AppSettings {
   followRedirects: boolean
   proxy: string
   acceptInvalidCerts: boolean
+}
+
+const APP_VERSION = '0.1.0'
+let updateInFlight = false
+
+async function checkForUpdates(manual = false) {
+  if (updateInFlight) return
+  try {
+    const update = await checkForUpdate()
+    if (!update) {
+      if (manual) showToast('当前已是最新版本', 'info')
+      return
+    }
+
+    const notes = update.body?.trim() ? `\n\n${update.body.trim()}` : ''
+    const shouldInstall = confirm(
+      `发现新版本 ${update.version}\n\n当前版本：${APP_VERSION}${notes}\n\n是否立即下载并安装？`,
+    )
+    if (!shouldInstall) {
+      await update.close()
+      return
+    }
+
+    updateInFlight = true
+    showToast('正在下载并安装更新…', 'info')
+    await update.downloadAndInstall()
+    await relaunch()
+  } catch (e) {
+    updateInFlight = false
+    const msg = e instanceof Error ? e.message : String(e)
+    showToast(manual ? `检查更新失败：${msg}` : '自动检查更新失败', manual ? 'error' : 'info')
+  }
 }
 
 interface FileAttachment {
@@ -4803,6 +4837,19 @@ function openSettingsModal() {
       )
       cookieSection.append(cookieHead, cookieHint, cookieList, addRow, clearRow)
       body.append(cookieSection)
+
+      const updateSection = document.createElement('div')
+      updateSection.className = 'cookie-manager'
+      const updateHead = document.createElement('div')
+      updateHead.className = 'modal-section-title'
+      updateHead.textContent = '关于与更新'
+      const updateHint = document.createElement('div')
+      updateHint.className = 'modal-hint'
+      updateHint.textContent = `当前版本：${APP_VERSION}`
+      const updateBtn = makeBtn('检查更新', 'btn-primary modal-btn-small', () => void checkForUpdates(true))
+      updateSection.append(updateHead, updateHint, updateBtn)
+      body.append(updateSection)
+
       void loadCookies()
     },
     footer: (close) => [
@@ -8403,6 +8450,7 @@ async function init() {
   })
 
   await refreshAll()
+  void checkForUpdates(false)
 }
 
 init().catch((e) => {

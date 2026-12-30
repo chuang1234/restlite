@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::AppState;
+use crate::db;
 use rusqlite::Connection;
 
 // ---------- 数据结构 ----------
@@ -37,6 +38,8 @@ pub struct SavedRequest {
     pub asserts: String,
     #[serde(default)]
     pub pre_script: String,
+    #[serde(default)]
+    pub tags: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -139,6 +142,8 @@ pub struct SavedRequestInput {
     pub asserts: String,
     #[serde(default)]
     pub pre_script: String,
+    #[serde(default = "default_json_array")]
+    pub tags: String,
 }
 
 fn default_json_array() -> String {
@@ -286,20 +291,21 @@ pub fn list_saved(
             extracts: row.get(12)?,
             asserts: row.get(13)?,
             pre_script: row.get(14)?,
+            tags: row.get(15)?,
         })
     };
     // 归档 = 全部已保存请求（包含已收藏的，收藏只是额外标记，不影响归档）。
     match folder_id {
         Some(fid) => {
             let mut stmt = conn
-                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script FROM saved_requests WHERE folder_id = ?1 ORDER BY updated_at DESC")
+                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags FROM saved_requests WHERE folder_id = ?1 ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt.query_map([fid], map_row).map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
         }
         None => {
             let mut stmt = conn
-                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script FROM saved_requests ORDER BY updated_at DESC")
+                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags FROM saved_requests ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -317,7 +323,7 @@ pub fn save_saved(
     if let Some(id) = input.id {
         let affected = conn
             .execute(
-                "UPDATE saved_requests SET name = ?2, method = ?3, url = ?4, headers = ?5, params = ?6, body = ?7, body_type = ?8, folder_id = ?9, is_favorite = ?10, updated_at = ?11, extracts = ?12, asserts = ?13, pre_script = ?14 WHERE id = ?1",
+                "UPDATE saved_requests SET name = ?2, method = ?3, url = ?4, headers = ?5, params = ?6, body = ?7, body_type = ?8, folder_id = ?9, is_favorite = ?10, updated_at = ?11, extracts = ?12, asserts = ?13, pre_script = ?14, tags = ?15 WHERE id = ?1",
                 (
                     &id,
                     &input.name,
@@ -333,6 +339,7 @@ pub fn save_saved(
                     &input.extracts,
                     &input.asserts,
                     &input.pre_script,
+                    &input.tags,
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -342,7 +349,7 @@ pub fn save_saved(
         // 目标记录已不存在（例如刚被删除）：按新建处理，避免 UPDATE 0 行静默丢数据。
     }
     conn.execute(
-        "INSERT INTO saved_requests (name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT INTO saved_requests (name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         (
             &input.name,
             &input.method,
@@ -358,6 +365,7 @@ pub fn save_saved(
             &input.extracts,
             &input.asserts,
             &input.pre_script,
+            &input.tags,
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -393,7 +401,7 @@ pub fn set_favorite(
 pub fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SavedRequest>, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
-        .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script FROM saved_requests WHERE is_favorite = 1 ORDER BY updated_at DESC")
+        .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags FROM saved_requests WHERE is_favorite = 1 ORDER BY updated_at DESC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
@@ -413,10 +421,28 @@ pub fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SavedRequest>, S
                 extracts: row.get(12)?,
                 asserts: row.get(13)?,
                 pre_script: row.get(14)?,
+                tags: row.get(15)?,
             })
         })
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_saved_tags(
+    state: State<'_, AppState>,
+    id: i64,
+    tags: Vec<String>,
+) -> Result<bool, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+    let affected = conn
+        .execute(
+            "UPDATE saved_requests SET tags = ?2, updated_at = ?3 WHERE id = ?1",
+            (id, tags_json, now_millis()),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(affected > 0)
 }
 
 // ---------- 历史记录 ----------
@@ -770,23 +796,41 @@ pub fn set_cookie(
     if host.is_empty() || name.is_empty() {
         return Err("Cookie 域名和名称不能为空".into());
     }
-    let mut jar = state.cookies.lock().map_err(|e| e.to_string())?;
-    jar.retain(|(h, n, _)| !(h == &host && n == &name));
-    jar.push((host, name, value.trim().to_string()));
+    let value = value.trim().to_string();
+    {
+        let mut jar = state.cookies.lock().map_err(|e| e.to_string())?;
+        jar.retain(|(h, n, _)| !(h == &host && n == &name));
+        jar.push((host.clone(), name.clone(), value.clone()));
+    }
+    if let Ok(conn) = state.conn.lock() {
+        db::upsert_cookie(&conn, &host, &name, &value);
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub fn delete_cookie(state: State<'_, AppState>, host: String, name: String) -> Result<(), String> {
-    let mut jar = state.cookies.lock().map_err(|e| e.to_string())?;
-    jar.retain(|(h, n, _)| !(h == &host.trim().to_string() && n == &name.trim().to_string()));
+    let host = host.trim().to_string();
+    let name = name.trim().to_string();
+    {
+        let mut jar = state.cookies.lock().map_err(|e| e.to_string())?;
+        jar.retain(|(h, n, _)| !(h == &host && n == &name));
+    }
+    if let Ok(conn) = state.conn.lock() {
+        db::delete_cookie_db(&conn, &host, &name);
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub fn clear_cookies(state: State<'_, AppState>) -> Result<(), String> {
-    let mut jar = state.cookies.lock().map_err(|e| e.to_string())?;
-    jar.clear();
+    {
+        let mut jar = state.cookies.lock().map_err(|e| e.to_string())?;
+        jar.clear();
+    }
+    if let Ok(conn) = state.conn.lock() {
+        db::clear_cookies_db(&conn);
+    }
     Ok(())
 }
 
@@ -807,6 +851,13 @@ fn store_set_cookie(state: &State<'_, AppState>, host: &str, header: &str) {
         jar.retain(|(h, n, _)| !(h == host && n == name));
         if !expired {
             jar.push((host.to_string(), name.to_string(), value.trim().to_string()));
+        }
+    }
+    if let Ok(conn) = state.conn.lock() {
+        if expired {
+            db::delete_cookie_db(&conn, host, name);
+        } else {
+            db::upsert_cookie(&conn, host, name, value.trim());
         }
     }
 }

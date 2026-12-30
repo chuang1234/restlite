@@ -38,10 +38,15 @@
             <div class="pane-toolbar">
               <span>按文件夹分组</span>
               <span class="pane-actions">
+                <select id="saved-sort" class="saved-sort-select" title="排序方式">
+                  <option value="updated">最近更新</option>
+                  <option value="name">名称 A→Z</option>
+                </select>
                 <button id="saved-collapse-all" class="btn-link pane-link" type="button">全部收起</button>
                 <button id="add-folder" class="btn-link pane-link" type="button">＋ 文件夹</button>
               </span>
             </div>
+            <div id="saved-tag-filter" class="saved-tag-filter"></div>
             <div class="pane-scroll" id="saved-scroll">
               <div id="archive-list" class="saved-tree"></div>
             </div>

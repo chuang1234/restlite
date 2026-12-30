@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 pub struct AppState {
     conn: Mutex<Connection>,
-    /// 会话级 Cookie 存储：(host, name, value)；退出应用后清空。
+    /// Cookie 存储：内存 + SQLite 持久化，重启应用后保留。
     cookies: Mutex<Vec<(String, String, String)>>,
     /// 进行中的请求取消标记：request_id -> AtomicBool
     cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -26,10 +26,17 @@ pub fn run() {
             }
             Ok(())
         })
-        .manage(AppState {
-            conn: Mutex::new(db::open_db()),
-            cookies: Mutex::new(Vec::new()),
-            cancels: Mutex::new(HashMap::new()),
+        .manage({
+            let conn = Mutex::new(db::open_db());
+            let initial_cookies = {
+                let c = conn.lock().expect("lock db for cookies");
+                db::load_cookies(&c)
+            };
+            AppState {
+                conn,
+                cookies: Mutex::new(initial_cookies),
+                cancels: Mutex::new(HashMap::new()),
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_folders,
@@ -40,6 +47,7 @@ pub fn run() {
             commands::delete_saved,
             commands::set_favorite,
             commands::list_favorites,
+            commands::set_saved_tags,
             commands::list_history,
             commands::get_history_response,
             commands::list_examples,

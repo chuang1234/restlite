@@ -31,6 +31,7 @@ export interface SavedRequest {
   extracts?: string
   asserts?: string
   pre_script?: string
+  tags?: string
 }
 
 export interface HistoryEntry {
@@ -108,6 +109,7 @@ export interface SavedRequestInput {
   extracts?: string
   asserts?: string
   pre_script?: string
+  tags?: string
 }
 
 export interface FormField {
@@ -181,6 +183,7 @@ export const api = {
   deleteSaved: (id: number) => invoke<boolean>('delete_saved', { id }),
   setFavorite: (id: number, favorite: boolean) => invoke<boolean>('set_favorite', { id, favorite }),
   listFavorites: () => invoke<SavedRequest[]>('list_favorites'),
+  setSavedTags: (id: number, tags: string[]) => invoke<boolean>('set_saved_tags', { id, tags }),
   listHistory: (limit?: number) => invoke<HistoryEntry[]>('list_history', { limit }),
   getHistoryResponse: (id: number) => invoke<HistoryResponse | null>('get_history_response', { id }),
   listExamples: () => invoke<ResponseExample[]>('list_examples'),

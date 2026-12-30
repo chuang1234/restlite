@@ -71,6 +71,7 @@ interface RequestTab {
   extractRules: ExtractRule[]
   assertRules: AssertRule[]
   preScript: string
+  tags: string[]
   inFlightId: number | null
   response: HttpResponse | null
   assertResults: AssertResult[] | null
@@ -90,35 +91,154 @@ interface AppSettings {
   followRedirects: boolean
   proxy: string
   acceptInvalidCerts: boolean
+  maskSensitive: boolean
 }
 
-const APP_VERSION = '1.0.3'
+const APP_VERSION = '1.1.0'
 let updateInFlight = false
+
+type AvailableUpdate = NonNullable<Awaited<ReturnType<typeof checkForUpdate>>>
+
+function askInstallUpdate(version: string, notes: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false
+    openModal({
+      title: `发现新版本 ${version}`,
+      build: (body) => {
+        const current = document.createElement('div')
+        current.className = 'update-meta'
+        current.textContent = `当前版本：${APP_VERSION}`
+        body.append(current)
+        if (notes) {
+          const noteBox = document.createElement('div')
+          noteBox.className = 'update-notes'
+          noteBox.textContent = notes
+          body.append(noteBox)
+        }
+      },
+      footer: (close) => [
+        makeBtn('取消', 'btn-default', () => {
+          settled = true
+          resolve(false)
+          close()
+        }),
+        makeBtn('立即更新', 'btn-primary', () => {
+          settled = true
+          resolve(true)
+          close()
+        }),
+      ],
+      onClose: () => {
+        if (!settled) resolve(false)
+      },
+    })
+  })
+}
+
+function downloadUpdateWithProgress(update: AvailableUpdate): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let downloaded = 0
+    let total = 0
+    let statusEl: HTMLDivElement | null = null
+    let barEl: HTMLDivElement | null = null
+    let metaEl: HTMLDivElement | null = null
+
+    const closeProgress = openModal({
+      title: '正在更新',
+      closable: false,
+      build: (body) => {
+        statusEl = document.createElement('div')
+        statusEl.className = 'update-status'
+        statusEl.textContent = '准备下载更新包…'
+
+        const track = document.createElement('div')
+        track.className = 'update-progress-track'
+        barEl = document.createElement('div')
+        barEl.className = 'update-progress-bar'
+        track.append(barEl)
+
+        metaEl = document.createElement('div')
+        metaEl.className = 'update-meta'
+
+        body.append(statusEl, track, metaEl)
+      },
+    })
+
+    const renderProgress = (status: string, percent: number | null) => {
+      if (statusEl) statusEl.textContent = status
+      if (barEl) {
+        if (percent === null) {
+          barEl.classList.add('indeterminate')
+          barEl.style.width = '100%'
+        } else {
+          barEl.classList.remove('indeterminate')
+          barEl.style.width = `${Math.min(100, percent)}%`
+        }
+      }
+      if (metaEl) {
+        if (total > 0) {
+          const pctText = percent === null ? '' : ` · ${percent}%`
+          metaEl.textContent = `${formatBytes(downloaded)} / ${formatBytes(total)}${pctText}`
+        } else {
+          metaEl.textContent = formatBytes(downloaded)
+        }
+      }
+    }
+
+    update
+      .downloadAndInstall((event) => {
+        if (event.event === 'Started') {
+          total = event.data.contentLength ?? 0
+          downloaded = 0
+          renderProgress('开始下载更新包…', total > 0 ? 0 : null)
+        } else if (event.event === 'Progress') {
+          downloaded += event.data.chunkLength
+          const percent = total > 0 ? Math.min(99, Math.round((downloaded / total) * 100)) : null
+          renderProgress('正在下载更新包…', percent)
+        } else if (event.event === 'Finished') {
+          renderProgress('下载完成，正在安装并重启…', 100)
+        }
+      })
+      .then(() => {
+        closeProgress()
+        resolve()
+      })
+      .catch((err) => {
+        closeProgress()
+        reject(err)
+      })
+  })
+}
 
 async function checkForUpdates(manual = false) {
   if (updateInFlight) return
+  let update: AvailableUpdate | null = null
   try {
-    const update = await checkForUpdate()
+    update = await checkForUpdate()
     if (!update) {
       if (manual) showToast('当前已是最新版本', 'info')
       return
     }
 
-    const notes = update.body?.trim() ? `\n\n${update.body.trim()}` : ''
-    const shouldInstall = confirm(
-      `发现新版本 ${update.version}\n\n当前版本：${APP_VERSION}${notes}\n\n是否立即下载并安装？`,
-    )
+    const notes = update.body?.trim() ?? ''
+    const shouldInstall = await askInstallUpdate(update.version, notes)
     if (!shouldInstall) {
       await update.close()
       return
     }
 
     updateInFlight = true
-    showToast('正在下载并安装更新…', 'info')
-    await update.downloadAndInstall()
+    await downloadUpdateWithProgress(update)
     await relaunch()
   } catch (e) {
     updateInFlight = false
+    if (update) {
+      try {
+        await update.close()
+      } catch {
+        // 更新资源可能已被安装流程释放，忽略关闭错误
+      }
+    }
     const msg = e instanceof Error ? e.message : String(e)
     showToast(manual ? `检查更新失败：${msg}` : '自动检查更新失败', manual ? 'error' : 'info')
   }
@@ -139,14 +259,24 @@ const folders = { items: [] as Folder[] }
 
 const SIDE_TAB_KEY = 'restlite.sidebar.tab.v1'
 const FOLDER_COLLAPSE_KEY = 'restlite.sidebar.folderCollapsed.v1'
+const SAVED_SORT_KEY = 'restlite.sidebar.savedSort.v1'
 type SideTab = 'saved' | 'favorites' | 'history'
+type SavedSort = 'updated' | 'name'
 let activeSideTab: SideTab = 'saved'
 const folderCollapsed = new Set<string>()
+let savedSort: SavedSort = 'updated'
+let activeTag: string | null = null
 
 function loadSideUiState() {
   try {
     const tab = localStorage.getItem(SIDE_TAB_KEY)
     if (tab === 'saved' || tab === 'favorites' || tab === 'history') activeSideTab = tab
+  } catch {
+    // ignore invalid local cache
+  }
+  try {
+    const sort = localStorage.getItem(SAVED_SORT_KEY)
+    if (sort === 'updated' || sort === 'name') savedSort = sort
   } catch {
     // ignore invalid local cache
   }
@@ -164,6 +294,14 @@ function loadSideUiState() {
 function saveFolderCollapsed() {
   try {
     localStorage.setItem(FOLDER_COLLAPSE_KEY, JSON.stringify(Array.from(folderCollapsed)))
+  } catch {
+    // ignore storage error
+  }
+}
+
+function saveSavedSort() {
+  try {
+    localStorage.setItem(SAVED_SORT_KEY, savedSort)
   } catch {
     // ignore storage error
   }
@@ -210,6 +348,15 @@ function initSideUi() {
     saveFolderCollapsed()
     renderArchive()
   })
+  const sortSelect = document.getElementById('saved-sort') as HTMLSelectElement | null
+  if (sortSelect) {
+    sortSelect.value = savedSort
+    sortSelect.addEventListener('change', () => {
+      savedSort = sortSelect.value === 'name' ? 'name' : 'updated'
+      saveSavedSort()
+      renderArchive()
+    })
+  }
 }
 
 let activeFolderId: number | null = null
@@ -222,6 +369,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   followRedirects: true,
   proxy: '',
   acceptInvalidCerts: false,
+  maskSensitive: true,
 }
 
 // ---------- 多标签页状态 ----------
@@ -253,6 +401,7 @@ function createBlankTab(): RequestTab {
     extractRules: [],
     assertRules: [],
     preScript: '',
+    tags: [],
     inFlightId: null,
     response: null,
     assertResults: null,
@@ -297,6 +446,7 @@ function serializeTabForStorage(tab: RequestTab, stripFileData = false): Record<
     extractRules: tab.extractRules,
     assertRules: tab.assertRules,
     preScript: tab.preScript,
+    tags: tab.tags,
   }
 }
 
@@ -385,6 +535,7 @@ function restoreTabsFromStorage(): RequestTab[] {
       extractRules: parseExtractRules(JSON.stringify(Array.isArray(t.extractRules) ? t.extractRules : [])),
       assertRules: parseAssertRules(JSON.stringify(Array.isArray(t.assertRules) ? t.assertRules : [])),
       preScript: typeof t.preScript === 'string' ? t.preScript : '',
+      tags: Array.isArray(t.tags) ? t.tags.filter((x: unknown) => typeof x === 'string') : [],
     })
   })
   if (!restored.length) return []
@@ -753,6 +904,7 @@ function loadSettings(): AppSettings {
       followRedirects: raw.followRedirects !== false,
       proxy: typeof raw.proxy === 'string' ? raw.proxy : '',
       acceptInvalidCerts: raw.acceptInvalidCerts === true,
+      maskSensitive: raw.maskSensitive !== false,
     }
   } catch {
     return { ...DEFAULT_SETTINGS }
@@ -761,6 +913,69 @@ function loadSettings(): AppSettings {
 
 function saveSettings(s: AppSettings) {
   localStorage.setItem('restlite.settings', JSON.stringify(s))
+}
+
+// ---------- 敏感信息识别与脱敏 ----------
+
+const SENSITIVE_KEY_PATTERNS: RegExp[] = [
+  /^authorization$/,
+  /^proxy-authorization$/,
+  /^cookie$/,
+  /^set-cookie$/,
+  /^x-api-key$/,
+  /^api[-_]?key$/,
+  /^apikey$/,
+  /^access[-_]?token$/,
+  /^access[-_]?token[-_]?secret$/,
+  /^secret[-_]?key$/,
+  /^secretkey$/,
+  /^access[-_]?key$/,
+  /^accesskey$/,
+  /^client[-_]?secret$/,
+  /^client[-_]?key$/,
+  /^password$/,
+  /^passwd$/,
+  /^pwd$/,
+  /^credential/,
+  /^token$/,
+  /^secret$/,
+  /^auth$/,
+  /^signature$/,
+  /^sign(ature)?$/,
+  /token|secret|password|passwd|pwd|apikey|api[-_]?key|credential/,
+]
+
+/** 判断请求头 / 参数 / 变量名是否属于敏感凭证字段。 */
+function isSensitiveKey(name: string): boolean {
+  const n = name.trim().toLowerCase()
+  if (!n) return false
+  return SENSITIVE_KEY_PATTERNS.some((re) => re.test(n))
+}
+
+/** 是否开启了敏感信息掩码（由设置控制）。 */
+function maskSensitiveEnabled(): boolean {
+  return loadSettings().maskSensitive !== false
+}
+
+/** 把敏感值处理成展示用掩码：保留首尾各 2 位，中间打码；短值整体打码。 */
+function maskValue(value: string): string {
+  const v = (value ?? '').trim()
+  if (!v) return ''
+  if (v.length <= 6) return '••••••'
+  const head = v.slice(0, 2)
+  const tail = v.slice(-2)
+  return `${head}••••••${tail}`
+}
+
+/** 设置开关变更后，把页面上已存在的请求头 / 参数行按最新设置刷新掩码类型。 */
+function refreshExistingMasking() {
+  document.querySelectorAll<HTMLElement>('.kv-row').forEach((row) => {
+    const kEl = row.querySelector<HTMLInputElement>('input[data-role="key"]')
+    const vEl = row.querySelector<HTMLInputElement>('input[data-role="value"]')
+    if (!kEl || !vEl) return
+    if (vEl.readOnly) return
+    vEl.type = maskSensitiveEnabled() && isSensitiveKey(kEl.value) ? 'password' : 'text'
+  })
 }
 
 function settingsToOptions(): RequestOptions {
@@ -779,6 +994,7 @@ function openModal(options: {
   title: string
   wide?: boolean
   cardClass?: string
+  closable?: boolean
   build: (body: HTMLElement, close: () => void) => void
   footer?: (close: () => void) => HTMLElement[]
   onClose?: () => void
@@ -801,6 +1017,7 @@ function openModal(options: {
   closeBtn.type = 'button'
   closeBtn.textContent = '×'
   closeBtn.title = '关闭'
+  if (options.closable === false) closeBtn.classList.add('hidden')
   head.append(title, closeBtn)
   const body = document.createElement('div')
   body.className = 'modal-body'
@@ -816,12 +1033,15 @@ function openModal(options: {
     document.removeEventListener('keydown', onKey)
     options.onClose?.()
   }
+  const closable = options.closable !== false
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') close()
+    if (closable && e.key === 'Escape') close()
   }
   document.addEventListener('keydown', onKey)
-  backdrop.addEventListener('click', close)
-  closeBtn.addEventListener('click', close)
+  if (closable) backdrop.addEventListener('click', close)
+  closeBtn.addEventListener('click', () => {
+    if (closable) close()
+  })
 
   options.build(body, close)
   if (options.footer) {
@@ -1208,20 +1428,27 @@ function addKvRow(container: HTMLElement, k = '', v = '', focus = false, enabled
   vInput.placeholder = '值'
   vInput.value = v
   vInput.dataset.role = 'value'
+
+  // 敏感凭证字段（Authorization / Cookie / token / password 等）的值默认掩码显示，真实值仍保留在内存中用于发送与保存。
+  const applyMaskType = () => {
+    const sensitive = isSensitiveKey(kInput.value)
+    vInput.type = maskSensitiveEnabled() && sensitive ? 'password' : 'text'
+  }
+  kInput.addEventListener('input', applyMaskType)
+  applyMaskType()
   const del = document.createElement('button')
   del.className = 'btn-del'
   del.textContent = '×'
   del.title = '删除这一行'
-  del.addEventListener('click', () => {
-    if (confirm('确定删除这一行吗？')) {
-      row.remove()
-      if (container.id === 'params-rows') {
-        syncUrlFromParams()
-        updateActiveTabDraft()
-        renderTabBar()
-      } else if (container.id === 'headers-rows') {
-        updateActiveTabDraft()
-      }
+  del.addEventListener('click', async () => {
+    if (!(await confirmModal('删除请求行', '确定删除这一行吗？'))) return
+    row.remove()
+    if (container.id === 'params-rows') {
+      syncUrlFromParams()
+      updateActiveTabDraft()
+      renderTabBar()
+    } else if (container.id === 'headers-rows') {
+      updateActiveTabDraft()
     }
   })
   row.append(chk, kInput, vInput, del)
@@ -1277,6 +1504,16 @@ function parseKvRows(raw: string): KvRow[] {
   }
 }
 
+function parseTags(raw?: string): string[] {
+  try {
+    const parsed = JSON.parse(raw || '[]')
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((x) => String(x).trim()).filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
 function serializeKvRows(rows: KvRow[]): string {
   return JSON.stringify(rows.map(([k, v, enabled]) => (enabled ? [k, v] : [k, v, false])))
 }
@@ -1292,6 +1529,13 @@ function createFormRow(field?: Partial<FormField>, focus = false): HTMLElement {
   const valInput = document.createElement('input')
   valInput.placeholder = '字段值'
   valInput.value = field?.value ?? ''
+  const applyMaskType = () => {
+    if (!valInput.readOnly) {
+      valInput.type = maskSensitiveEnabled() && isSensitiveKey(keyInput.value) ? 'password' : 'text'
+    }
+  }
+  keyInput.addEventListener('input', applyMaskType)
+  applyMaskType()
   const fileBtn = document.createElement('button')
   fileBtn.type = 'button'
   fileBtn.className = 'file-btn'
@@ -1305,11 +1549,10 @@ function createFormRow(field?: Partial<FormField>, focus = false): HTMLElement {
   del.className = 'btn-del'
   del.textContent = '×'
   del.title = '删除这一行'
-  del.addEventListener('click', () => {
-    if (confirm('确定删除这一行吗？')) {
-      row.remove()
-      updateActiveTabDraft()
-    }
+  del.addEventListener('click', async () => {
+    if (!(await confirmModal('删除表单字段', '确定删除这一行吗？'))) return
+    row.remove()
+    updateActiveTabDraft()
   })
 
   const attachFile = (file: FileAttachment) => {
@@ -1436,19 +1679,77 @@ interface SavedGroup {
   items: SavedRequest[]
 }
 
+function filteredArchive(): SavedRequest[] {
+  if (!activeTag) return archive.items
+  return archive.items.filter((i) => parseTags(i.tags).includes(activeTag as string))
+}
+
+function sortSavedItems(items: SavedRequest[]): SavedRequest[] {
+  const arr = [...items]
+  if (savedSort === 'name') {
+    arr.sort((a, b) =>
+      (a.name || a.url || '').localeCompare(b.name || b.url || '', 'zh-Hans-CN'),
+    )
+  } else {
+    arr.sort((a, b) => b.updated_at - a.updated_at)
+  }
+  return arr
+}
+
 function savedGroups(): SavedGroup[] {
   const validIds = new Set(folders.items.map((f) => f.id))
+  const filtered = filteredArchive()
   const groups: SavedGroup[] = folders.items.map((folder) => ({
     key: `f-${folder.id}`,
     folder,
     name: folder.name,
-    items: archive.items.filter((i) => i.folder_id === folder.id),
+    items: sortSavedItems(filtered.filter((i) => i.folder_id === folder.id)),
   }))
-  const ungrouped = archive.items.filter((i) => i.folder_id == null || !validIds.has(i.folder_id))
+  const ungrouped = filtered.filter((i) => i.folder_id == null || !validIds.has(i.folder_id))
   if (ungrouped.length || !folders.items.length) {
-    groups.push({ key: 'ungrouped', folder: null, name: '未分组', items: ungrouped })
+    groups.push({ key: 'ungrouped', folder: null, name: '未分组', items: sortSavedItems(ungrouped) })
   }
   return groups
+}
+
+function allSavedTags(): Array<{ tag: string; count: number }> {
+  const map = new Map<string, number>()
+  archive.items.forEach((i) => {
+    parseTags(i.tags).forEach((t) => map.set(t, (map.get(t) ?? 0) + 1))
+  })
+  return [...map.entries()]
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => a.tag.localeCompare(b.tag, 'zh-Hans-CN'))
+}
+
+function renderTagFilter() {
+  const box = $('saved-tag-filter')
+  if (!box) return
+  box.innerHTML = ''
+  const tags = allSavedTags()
+  if (!tags.length) return
+
+  const allChip = document.createElement('button')
+  allChip.type = 'button'
+  allChip.className = `saved-tag-chip${activeTag == null ? ' active' : ''}`
+  allChip.textContent = '全部'
+  allChip.addEventListener('click', () => {
+    activeTag = null
+    renderArchive()
+  })
+  box.appendChild(allChip)
+
+  tags.forEach(({ tag, count }) => {
+    const chip = document.createElement('button')
+    chip.type = 'button'
+    chip.className = `saved-tag-chip${activeTag === tag ? ' active' : ''}`
+    chip.textContent = `${tag} · ${count}`
+    chip.addEventListener('click', () => {
+      activeTag = activeTag === tag ? null : tag
+      renderArchive()
+    })
+    box.appendChild(chip)
+  })
 }
 
 function currentFolderGroupKeys(): string[] {
@@ -1457,6 +1758,7 @@ function currentFolderGroupKeys(): string[] {
 
 /** 已保存请求统一按文件夹分组渲染（文件夹分组可逐个收起/展开） */
 function renderArchive() {
+  renderTagFilter()
   const tree = $('archive-list')
   if (!tree) return
   const scroller = document.getElementById('saved-scroll')
@@ -1474,6 +1776,15 @@ function renderArchive() {
     const empty = document.createElement('div')
     empty.className = 'empty-hint'
     empty.textContent = '暂无已保存请求，点击「保存」即可存入这里'
+    tree.appendChild(empty)
+    restoreScroll()
+    return
+  }
+  if (!filteredArchive().length) {
+    collapseAllBtn?.classList.add('hidden')
+    const empty = document.createElement('div')
+    empty.className = 'empty-hint'
+    empty.textContent = activeTag ? `标签「${activeTag}」下没有匹配的请求` : '暂无已保存请求'
     tree.appendChild(empty)
     restoreScroll()
     return
@@ -1553,7 +1864,7 @@ function renderFolders() {
 }
 
 async function onDeleteFolder(folder: Folder) {
-  if (!confirm(`确定删除文件夹「${folder.name}」吗？文件夹内的请求不会被删除，仍会保留在已保存中。`)) return
+  if (!(await confirmModal('删除文件夹', `确定删除文件夹「${folder.name}」吗？文件夹内的请求不会被删除，仍会保留在已保存中。`))) return
   try {
     await api.deleteFolder(folder.id)
     if (activeFolderId === folder.id) activeFolderId = null
@@ -1563,7 +1874,7 @@ async function onDeleteFolder(folder: Folder) {
     await refreshArchive()
     showToast('已删除文件夹', 'success')
   } catch (e) {
-    alert(`删除文件夹失败：${String(e)}`)
+    showToast(`删除文件夹失败：${String(e)}`, 'error')
   }
 }
 
@@ -1651,11 +1962,34 @@ function savedItemEl(item: SavedRequest, source: 'favorite' | 'archive'): HTMLLI
   url.className = 'side-item-url'
   url.textContent = item.url || ''
   body.append(top, url)
+
+  const tags = parseTags(item.tags)
+  if (tags.length) {
+    const tagsRow = document.createElement('span')
+    tagsRow.className = 'side-item-tags'
+    tags.forEach((t) => {
+      const tag = document.createElement('span')
+      tag.className = 'side-item-tag'
+      tag.textContent = t
+      tagsRow.appendChild(tag)
+    })
+    body.appendChild(tagsRow)
+  }
   li.append(badge, body)
   li.addEventListener('click', () => loadFromSaved(item))
 
   const actions = document.createElement('span')
   actions.className = 'side-item-actions'
+  const tagBtn = document.createElement('button')
+  tagBtn.type = 'button'
+  tagBtn.className = 'item-action-btn'
+  tagBtn.textContent = '标签'
+  tagBtn.title = '编辑标签'
+  tagBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    void promptEditTags(item)
+  })
+  actions.appendChild(tagBtn)
   if (source === 'favorite') {
     // 收藏夹里的「移出」只是取消收藏，记录仍保留在已保存，不删数据。
     const unfav = document.createElement('button')
@@ -1683,6 +2017,59 @@ function savedItemEl(item: SavedRequest, source: 'favorite' | 'archive'): HTMLLI
   }
   li.appendChild(actions)
   return li
+}
+
+function parseTagInput(text: string): string[] {
+  const parts = text
+    .split(/[,，、;；\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const seen = new Set<string>()
+  const out: string[] = []
+  parts.forEach((p) => {
+    if (!seen.has(p)) {
+      seen.add(p)
+      out.push(p)
+    }
+  })
+  return out
+}
+
+async function promptEditTags(item: SavedRequest) {
+  const current = parseTags(item.tags)
+  let input: HTMLInputElement
+  openModal({
+    title: '编辑标签',
+    build(body) {
+      input = document.createElement('input')
+      input.className = 'modal-input'
+      input.value = current.join(', ')
+      input.placeholder = '多个标签用逗号分隔，例如：登录, 订单, 冒烟'
+      const hint = document.createElement('div')
+      hint.className = 'modal-hint'
+      hint.textContent = '标签用于在左侧按类别筛选；留空表示移除全部标签。'
+      body.append(makeLabeled('标签', input), hint)
+      setTimeout(() => {
+        input.focus()
+        input.select()
+      }, 30)
+    },
+    footer: (close) => [
+      makeBtn('取消', 'btn-default', () => close()),
+      makeBtn('保存', 'btn-primary', async () => {
+        const tags = parseTagInput(input.value)
+        try {
+          await api.setSavedTags(item.id, tags)
+          if (activeTab().savedId === item.id) activeTab().tags = tags
+          await refreshArchiveAndFavorites()
+          showToast('标签已更新', 'success')
+          close()
+        } catch (e) {
+          showToast(`保存标签失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+        }
+      }),
+    ],
+  })
 }
 
 // ---------- 载入草稿 ----------
@@ -2308,6 +2695,7 @@ function loadFromSaved(item: SavedRequest) {
   tab.extractRules = parseExtractRules(item.extracts)
   tab.assertRules = parseAssertRules(item.asserts)
   tab.preScript = item.pre_script || ''
+  tab.tags = parseTags(item.tags)
   tab.response = null
   tab.assertResults = null
   tab.extractSummary = ''
@@ -3593,11 +3981,10 @@ function addAssertRow(rule?: AssertRule) {
   del.type = 'button'
   del.textContent = '×'
   del.title = '删除这条断言'
-  del.addEventListener('click', () => {
-    if (confirm('确定删除这条断言吗？')) {
-      row.remove()
-      updateActiveTabDraft()
-    }
+  del.addEventListener('click', async () => {
+    if (!(await confirmModal('删除断言', '确定删除这条断言吗？'))) return
+    row.remove()
+    updateActiveTabDraft()
   })
   typeSel.addEventListener('change', () => {
     updateAssertRowUi(row)
@@ -4458,7 +4845,7 @@ async function onCopyOutput() {
 // ---------- 保存 / 收藏 / 删除 ----------
 
 /** 把当前编辑器内容写入数据库：有关联 id 则更新，无关联（或记录已消失）则新建；返回真实记录 id。 */
-async function persistDraft(name: string, folderId: number | null = activeTab().folderId): Promise<number> {
+async function persistDraft(name: string, folderId: number | null = activeTab().folderId, tags: string[] = activeTab().tags): Promise<number> {
   const tab = activeTab()
   syncUrlFromParams()
   const method = ($('method') as HTMLSelectElement).value
@@ -4497,8 +4884,10 @@ async function persistDraft(name: string, folderId: number | null = activeTab().
     extracts,
     asserts,
     pre_script: preScript,
+    tags: JSON.stringify(tags),
   })
   tab.preScript = preScript
+  tab.tags = tags
   tab.savedId = savedId
   tab.name = name
   tab.folderId = folderId
@@ -4516,10 +4905,11 @@ async function persistDraft(name: string, folderId: number | null = activeTab().
 }
 
 /** 首次保存弹窗：输入名称并选择分组（可直接新建分组）；取消返回 null */
-function promptSaveModal(): Promise<{ name: string; folderId: number | null } | null> {
+function promptSaveModal(): Promise<{ name: string; folderId: number | null; tags: string[] } | null> {
   return new Promise((resolve) => {
     let settled = false
     let nameInput: HTMLInputElement
+    let tagInput: HTMLInputElement
     let selectedFolderId: number | null = null
     const url = ($('url') as HTMLInputElement).value.trim()
     const initialFolder = activeTab().folderId ?? activeFolderId
@@ -4541,6 +4931,11 @@ function promptSaveModal(): Promise<{ name: string; folderId: number | null } | 
             okBtn?.click()
           }
         })
+
+        tagInput = document.createElement('input')
+        tagInput.className = 'modal-input'
+        tagInput.placeholder = '多个标签用逗号分隔，例如：登录, 订单, 冒烟'
+        tagInput.value = activeTab().tags.join(', ')
 
         const groupTitle = document.createElement('div')
         groupTitle.className = 'save-group-head'
@@ -4655,7 +5050,7 @@ function promptSaveModal(): Promise<{ name: string; folderId: number | null } | 
         const hint = document.createElement('div')
         hint.className = 'modal-hint save-group-note'
         hint.textContent = '保存后可在左侧「已保存」和对应分组中找到；收藏是独立标记，不会移动或删除分组里的请求。'
-        body.append(makeLabeled('请求名称', nameInput), groupTitle, picker, createRow, hint)
+        body.append(makeLabeled('请求名称', nameInput), makeLabeled('标签', tagInput), groupTitle, picker, createRow, hint)
         setTimeout(() => {
           nameInput.focus()
           nameInput.select()
@@ -4675,7 +5070,7 @@ function promptSaveModal(): Promise<{ name: string; folderId: number | null } | 
               ? selectedFolderId
               : null
           settled = true
-          resolve({ name, folderId: fid })
+          resolve({ name, folderId: fid, tags: parseTagInput(tagInput.value) })
           close()
         }),
       ],
@@ -4689,30 +5084,33 @@ function promptSaveModal(): Promise<{ name: string; folderId: number | null } | 
 async function onSave() {
   const url = ($('url') as HTMLInputElement).value.trim()
   if (!url) {
-    alert('请先填写请求地址')
+    showToast('请先填写请求地址', 'error')
     return
   }
   const tab = activeTab()
   const isFirstSave = tab.savedId == null
   let name: string
   let folderId: number | null
+  let tags: string[]
   if (isFirstSave) {
     // 第一次保存：让用户选择分组（含新建分组）。
     const info = await promptSaveModal()
     if (!info) return
     name = info.name
     folderId = info.folderId
+    tags = info.tags
   } else {
-    // 已保存过：直接更新当前记录，不改变所在分组。
+    // 已保存过：直接更新当前记录，不改变所在分组与标签。
     name = tab.name.trim() || url
     const record = archive.items.find((item) => item.id === tab.savedId)
     folderId = record ? record.folder_id : tab.folderId
+    tags = tab.tags
   }
   try {
     const groupKey = folderId == null ? 'ungrouped' : `f-${folderId}`
     if (folderCollapsed.delete(groupKey)) saveFolderCollapsed()
     setSideTab('saved')
-    await persistDraft(name, folderId)
+    await persistDraft(name, folderId, tags)
     await refreshArchiveAndFavorites()
     if (isFirstSave) {
       const groupName = folderId == null ? '未分组' : folders.items.find((f) => f.id === folderId)?.name ?? '未分组'
@@ -4721,7 +5119,7 @@ async function onSave() {
       showToast('已更新保存', 'success')
     }
   } catch (e) {
-    alert(`保存失败：${String(e)}`)
+    showToast(`保存失败：${String(e)}`, 'error')
   }
 }
 
@@ -4732,7 +5130,7 @@ async function onToggleFavorite() {
     if (tab.savedId == null) {
       const url = ($('url') as HTMLInputElement).value.trim()
       if (!url) {
-        alert('请先填写请求地址')
+        showToast('请先填写请求地址', 'error')
         return
       }
       const info = await promptSaveModal()
@@ -4756,7 +5154,7 @@ async function onToggleFavorite() {
     }
     await refreshArchiveAndFavorites()
   } catch (e) {
-    alert(`收藏操作失败：${String(e)}`)
+    showToast(`收藏操作失败：${String(e)}`, 'error')
   }
 }
 
@@ -4765,7 +5163,7 @@ async function onDeleteSaved(id: number) {
   const msg = isFav
     ? '从已保存删除后，收藏夹中的这条请求也会一并删除，确定删除吗？'
     : '确定永久删除这条请求吗？删除后无法恢复。'
-  if (!confirm(msg)) return
+  if (!(await confirmModal('删除请求', msg))) return
   try {
     await api.deleteSaved(id)
     // 删的正是某个标签页关联的记录：只断开关联、保留表单内容，方便直接再保存为新记录。
@@ -4776,17 +5174,17 @@ async function onDeleteSaved(id: number) {
     renderTabBar()
     await refreshArchiveAndFavorites()
   } catch (e) {
-    alert(`删除失败：${String(e)}`)
+    showToast(`删除失败：${String(e)}`, 'error')
   }
 }
 
 async function onUnfavorite(id: number) {
-  if (!confirm('确定从收藏夹移出这条请求吗？记录仍会保留在已保存中。')) return
+  if (!(await confirmModal('移出收藏', '确定从收藏夹移出这条请求吗？记录仍会保留在已保存中。', '移出', { danger: false }))) return
   try {
     await api.setFavorite(id, false)
     await refreshArchiveAndFavorites()
   } catch (e) {
-    alert(`移出收藏失败：${String(e)}`)
+    showToast(`移出收藏失败：${String(e)}`, 'error')
   }
 }
 
@@ -4932,13 +5330,13 @@ function openAuthModal() {
       toggleFields()
     },
     footer: (close) => [
-      makeBtn('清除鉴权', 'btn-danger-soft', () => {
+      makeBtn('清除鉴权', 'btn-danger-soft', async () => {
         const row = findAuthRow()
         if (!row) {
           showToast('当前没有 Authorization 请求头', 'info')
           return
         }
-        if (!confirm('确定清除 Authorization 请求头吗？')) return
+        if (!(await confirmModal('清除鉴权', '确定清除 Authorization 请求头吗？'))) return
         row.row.remove()
         updateActiveTabDraft()
         close()
@@ -5005,6 +5403,7 @@ function openSettingsModal() {
   let redirectChk!: HTMLInputElement
   let proxyInput!: HTMLInputElement
   let certChk!: HTMLInputElement
+  let maskChk!: HTMLInputElement
   let cookieList!: HTMLElement
   let cookieHostInput!: HTMLInputElement
   let cookieNameInput!: HTMLInputElement
@@ -5034,7 +5433,8 @@ function openSettingsModal() {
       name.title = cookie.name
       const value = document.createElement('span')
       value.className = 'cookie-value'
-      value.textContent = cookie.value
+      const masked = maskSensitiveEnabled()
+      value.textContent = masked ? maskValue(cookie.value) : cookie.value
       value.title = cookie.value
       const delBtn = makeBtn('删除', 'btn-default modal-btn-small', async () => {
         try {
@@ -5099,16 +5499,25 @@ function openSettingsModal() {
       cs.textContent = '允许自签 / 无效的 HTTPS 证书（仅内网调试时开启）'
       certLabel.append(certChk, cs)
 
-      body.append(makeLabeled('请求超时（秒，1–600）', timeoutInput), makeLabeled('代理地址（可选）', proxyInput), redirectLabel, certLabel)
+      maskChk = document.createElement('input')
+      maskChk.type = 'checkbox'
+      maskChk.checked = s.maskSensitive
+      const maskLabel = document.createElement('label')
+      maskLabel.className = 'modal-check'
+      const ms = document.createElement('span')
+      ms.textContent = '敏感信息掩码：对 Authorization、Cookie、Token、密码、密钥等凭证值打码显示（真实值仍保留，不影响发送与保存）'
+      maskLabel.append(maskChk, ms)
+
+      body.append(makeLabeled('请求超时（秒，1–600）', timeoutInput), makeLabeled('代理地址（可选）', proxyInput), redirectLabel, certLabel, maskLabel)
 
       const cookieSection = document.createElement('div')
       cookieSection.className = 'cookie-manager'
       const cookieHead = document.createElement('div')
       cookieHead.className = 'modal-section-title'
-      cookieHead.textContent = 'Cookies（当前会话）'
+      cookieHead.textContent = 'Cookies（已持久化）'
       const cookieHint = document.createElement('div')
       cookieHint.className = 'modal-hint'
-      cookieHint.textContent = '自动携带服务端通过 Set-Cookie 下发的 Cookie；也可手动新增、编辑或删除。重启应用后会话 Cookie 会清空。'
+      cookieHint.textContent = '自动携带服务端通过 Set-Cookie 下发的 Cookie；也可手动新增、编辑或删除。Cookies 已持久化保存，重启应用后仍然保留。'
 
       cookieList = document.createElement('div')
       cookieList.className = 'cookie-list'
@@ -5149,7 +5558,7 @@ function openSettingsModal() {
       clearRow.className = 'modal-row'
       clearRow.append(
         makeBtn('清除全部 Cookies', 'btn-danger-soft modal-btn-small', async () => {
-          if (!confirm('确定清除当前会话保存的全部 Cookies 吗？')) return
+          if (!(await confirmModal('清除 Cookies', '确定清除当前会话保存的全部 Cookies 吗？'))) return
           try {
             await api.clearCookies()
             await loadCookies()
@@ -5190,7 +5599,9 @@ function openSettingsModal() {
           followRedirects: redirectChk.checked,
           proxy: proxyInput.value.trim(),
           acceptInvalidCerts: certChk.checked,
+          maskSensitive: maskChk.checked,
         })
+        refreshExistingMasking()
         close()
         showToast('设置已保存', 'success')
       }),
@@ -5240,8 +5651,8 @@ function openHelpModal() {
           title: '鉴权与 Cookies',
           html: `<ul>
             <li>点击工具栏的鉴权按钮，可选择 <b>Bearer Token</b>、<b>Basic Auth</b>、<b>API Key</b> 或 <b>自定义请求头</b>；应用后会写入当前请求头并随请求一起保存。</li>
-            <li>服务端通过 <code>Set-Cookie</code> 下发的 Cookie 会在当前会话内自动携带；在「设置 → Cookies」中可查看、新增、删除或清空会话 Cookie。</li>
-            <li>当前 Cookie 为会话级内存存储，重启应用后清空；WebSocket / SSE 鉴权通常需把 Token 放在 URL 查询参数中，浏览器原生长连接 API 不支持手动添加自定义请求头。</li>
+            <li>服务端通过 <code>Set-Cookie</code> 下发的 Cookie 会自动携带；在「设置 → Cookies」中可查看、新增、删除或清空，Cookies 已持久化保存，重启应用后仍然保留。</li>
+            <li>WebSocket / SSE 鉴权通常需把 Token 放在 URL 查询参数中，浏览器原生长连接 API 不支持手动添加自定义请求头。</li>
           </ul>`,
         },
         {
@@ -5416,17 +5827,21 @@ function openVarsModal() {
     valInput.className = 'modal-input grow'
     valInput.placeholder = '变量值'
     valInput.value = v
+    const applyMaskType = () => {
+      valInput.type = maskSensitiveEnabled() && isSensitiveKey(keyInput.value) ? 'password' : 'text'
+    }
+    keyInput.addEventListener('input', applyMaskType)
+    applyMaskType()
     const del = document.createElement('button')
     del.type = 'button'
     del.className = 'btn-del'
     del.textContent = '×'
     del.title = '删除该变量'
-    del.addEventListener('click', () => {
-      if (confirm('确定删除这个变量吗？')) {
-        const idx = rows.findIndex((r) => r.row === row)
-        if (idx >= 0) rows.splice(idx, 1)
-        row.remove()
-      }
+    del.addEventListener('click', async () => {
+      if (!(await confirmModal('删除变量', '确定删除这个变量吗？'))) return
+      const idx = rows.findIndex((r) => r.row === row)
+      if (idx >= 0) rows.splice(idx, 1)
+      row.remove()
     })
     row.append(keyInput, valInput, del)
     box.appendChild(row)
@@ -5508,13 +5923,13 @@ function openVarsModal() {
         nameInput.select()
       })
 
-      const delEnvBtn = makeBtn('删除环境', 'btn-danger-soft modal-btn-small', () => {
+      const delEnvBtn = makeBtn('删除环境', 'btn-danger-soft modal-btn-small', async () => {
         if (draft.length <= 1) {
           showToast('至少保留一个环境', 'error')
           return
         }
         const env = currentEnv()
-        if (!confirm(`确定删除环境「${env.name}」吗？其中的变量会一并删除，不影响其他环境。`)) return
+        if (!(await confirmModal('删除环境', `确定删除环境「${env.name}」吗？其中的变量会一并删除，不影响其他环境。`))) return
         const idx = draft.findIndex((e) => e.id === selectedId)
         draft.splice(idx, 1)
         selectedId = draft[Math.max(0, idx - 1)].id
@@ -5601,12 +6016,11 @@ function openExtractModal() {
     del.className = 'btn-del'
     del.textContent = '×'
     del.title = '删除这条提取规则'
-    del.addEventListener('click', () => {
-      if (confirm('确定删除这条提取规则吗？')) {
-        const idx = refs.findIndex((r) => r.row === row)
-        if (idx >= 0) refs.splice(idx, 1)
-        row.remove()
-      }
+    del.addEventListener('click', async () => {
+      if (!(await confirmModal('删除提取规则', '确定删除这条提取规则吗？'))) return
+      const idx = refs.findIndex((r) => r.row === row)
+      if (idx >= 0) refs.splice(idx, 1)
+      row.remove()
     })
     row.append(nameInput, typeSel, exprInput, del)
     listBox.appendChild(row)
@@ -7481,10 +7895,11 @@ function applyParsedCurl(p: ParsedCurl) {
 }
 
 async function buildBackup(): Promise<string> {
-  const [allFolders, allSaved, allHistory] = await Promise.all([
+  const [allFolders, allSaved, allHistory, allCookies] = await Promise.all([
     api.listFolders(),
     api.listSaved(),
     api.listHistory(1000000),
+    api.listCookies(),
   ])
   const folderNames = new Map(allFolders.map((f) => [f.id, f.name]))
   return JSON.stringify(
@@ -7506,6 +7921,7 @@ async function buildBackup(): Promise<string> {
         extracts: item.extracts ?? '[]',
         asserts: item.asserts ?? '[]',
         pre_script: item.pre_script ?? '',
+        tags: item.tags ?? '[]',
       })),
       history: allHistory.map((h) => ({
         method: h.method,
@@ -7524,6 +7940,7 @@ async function buildBackup(): Promise<string> {
       environments: loadEnvs(),
       active_env_id: getActiveEnvId(),
       vars: loadVars(),
+      cookies: allCookies.map((c) => ({ host: c.host, name: c.name, value: c.value })),
       settings: loadSettings(),
     },
     null,
@@ -7536,6 +7953,7 @@ interface BackupRestoreResult {
   history: number
   vars: boolean
   settings: boolean
+  cookies: number
 }
 
 async function importBackup(raw: string): Promise<BackupRestoreResult> {
@@ -7570,6 +7988,11 @@ async function importBackup(raw: string): Promise<BackupRestoreResult> {
   for (const item of Array.isArray(data.saved) ? data.saved : []) {
     if (!item || typeof item.url !== 'string' || !item.url.trim()) continue
     const folderId = await ensureFolder(item.folder)
+    const tagsJson = Array.isArray(item.tags)
+      ? JSON.stringify(item.tags.map((t: unknown) => String(t).trim()).filter(Boolean))
+      : typeof item.tags === 'string' && item.tags.trim()
+        ? item.tags
+        : '[]'
     await api.saveSaved({
       id: null,
       name: String(item.name || item.url),
@@ -7584,6 +8007,7 @@ async function importBackup(raw: string): Promise<BackupRestoreResult> {
       extracts: typeof item.extracts === 'string' ? item.extracts : JSON.stringify(item.extracts ?? []),
       asserts: typeof item.asserts === 'string' ? item.asserts : JSON.stringify(item.asserts ?? []),
       pre_script: typeof item.pre_script === 'string' ? item.pre_script : '',
+      tags: tagsJson,
     })
     savedCount++
   }
@@ -7644,11 +8068,21 @@ async function importBackup(raw: string): Promise<BackupRestoreResult> {
     settingsRestored = true
   }
 
+  let cookiesRestored = 0
+  if (Array.isArray(data.cookies)) {
+    for (const c of data.cookies) {
+      if (!c || typeof c.host !== 'string' || typeof c.name !== 'string') continue
+      await api.setCookie(c.host, c.name, String(c.value ?? ''))
+      cookiesRestored++
+    }
+  }
+
   return {
     saved: savedCount,
     history: historyCount,
     vars: varsRestored,
     settings: settingsRestored,
+    cookies: cookiesRestored,
   }
 }
 
@@ -8180,6 +8614,7 @@ async function importStructuredApi(raw: string): Promise<{ saved: number; folder
         extracts: '[]',
         asserts: '[]',
         pre_script: '',
+        tags: '[]',
       })
       saved++
     } catch (e) {
@@ -8347,7 +8782,7 @@ function openToolsModal() {
         ]
           .filter(Boolean)
           .join('、')
-        if (!confirm(`将导入${detail || '备份数据'}（不会覆盖现有数据），确定继续吗？`)) return
+        if (!(await confirmModal('导入备份', `将导入${detail || '备份数据'}（不会覆盖现有数据），确定继续吗？`, '继续导入', { danger: false }))) return
         try {
           const r = await importBackup(raw)
           await refreshAll()
@@ -8356,6 +8791,7 @@ function openToolsModal() {
           if (r.history) parts.push(`${r.history} 条历史`)
           if (r.vars) parts.push('环境变量')
           if (r.settings) parts.push('设置')
+          if (r.cookies) parts.push(`${r.cookies} 条 Cookie`)
           showToast(`已恢复：${parts.join('、')}`, 'success')
         } catch (e) {
           showToast(String(e instanceof Error ? e.message : e), 'error')
@@ -8770,7 +9206,7 @@ async function init() {
   updateBodyMode()
 
   $('clear-history').addEventListener('click', async () => {
-    if (!confirm('确定清空全部历史记录？')) return
+    if (!(await confirmModal('清空历史记录', '确定清空全部历史记录？'))) return
     await api.clearHistory()
     await refreshHistory()
   })
@@ -8781,5 +9217,5 @@ async function init() {
 
 init().catch((e) => {
   console.error('init failed', e)
-  alert(`初始化失败：${String(e)}`)
+  showToast(`初始化失败：${String(e)}`, 'error')
 })

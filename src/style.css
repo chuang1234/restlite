@@ -544,6 +544,72 @@ body {
   white-space: nowrap;
 }
 
+.side-item-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.side-item-tag {
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--primary);
+  background: rgba(59, 110, 246, 0.1);
+  border: 1px solid rgba(59, 110, 246, 0.18);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saved-sort-select {
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.saved-tag-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 0 4px 8px;
+}
+
+.saved-tag-chip {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+}
+
+.saved-tag-chip:hover {
+  color: var(--primary);
+  border-color: var(--primary);
+}
+
+.saved-tag-chip.active {
+  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
 .side-item-sub {
   display: flex;
   align-items: center;
@@ -3798,6 +3864,51 @@ button:active {
   line-height: 1.7;
   color: var(--text);
   white-space: pre-wrap;
+}
+
+.update-meta {
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+
+.update-notes {
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--inset);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.update-status {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.update-progress-track {
+  height: 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--inset);
+  border: 1px solid var(--border);
+}
+
+.update-progress-bar {
+  height: 100%;
+  min-width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), var(--accent));
+  transition: width 180ms ease;
+}
+
+.update-progress-bar.indeterminate {
+  width: 100%;
+  opacity: 0.55;
 }
 
 .script-toolbar {

@@ -1,6 +1,6 @@
 [package]
 name = "restlite"
-version = "1.0.3"
+version = "1.1.0"
 description = "Lightweight Postman-like HTTP client"
 license = "MIT"
 edition = "2021"

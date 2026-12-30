@@ -29,9 +29,10 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试�
 
 - 支持无鉴权、Bearer Token、Basic Auth、API Key、自定义请求头。
 - 鉴权信息会写入当前请求头，并随请求一起保存。
-- 服务端通过 `Set-Cookie` 下发的 Cookie 会在当前会话内自动携带。
-- 设置面板中可查看、新增、删除或清空会话 Cookie。
-- 当前 Cookie 为会话级内存存储，重启应用后清空。
+- 服务端通过 `Set-Cookie` 下发的 Cookie 会自动携带。
+- 设置面板中可查看、新增、删除或清空 Cookie。
+- Cookie 已持久化到本地 SQLite，重启应用后仍然保留。
+- 敏感信息掩码：Authorization、Cookie、Token、密码、密钥等凭证字段的值默认打码显示，真实值仍保留用于发送与保存；可在设置中关闭。
 
 ### 环境变量与动态变量
 
@@ -71,7 +72,9 @@ return { url, method, headers, body }
 
 ### 已保存、收藏夹与历史
 
-- **已保存**：把请求保存到分组文件夹；首次保存时可选择分组或新建分组。
+- **已保存**：把请求保存到分组文件夹；首次保存时可选择分组或新建分组，也可为请求添加多个标签。
+- **标签**：保存或后续在列表项上点击「标签」即可维护多标签；列表项展示标签徽标，侧栏顶部按标签 chips 点击筛选，支持再次点击取消筛选。
+- **排序**：已保存列表可在「最近更新」和「名称 A→Z」之间切换，偏好自动保留。
 - **收藏夹**：收藏只是独立标记，不会把请求从已保存或分组中移走；取消收藏也不会删除记录。
 - **历史记录**：每次发送都会保存本次请求入参与响应出参快照，包括方法、地址、请求头、请求体、选项、状态码、耗时、响应头和响应体；点击历史可回看当时的完整请求与响应。
 - 侧边栏支持收起/展开分组；全局搜索可同时筛选历史记录、收藏夹和已保存请求。
@@ -324,7 +327,11 @@ restlite/
 
 ### Cookie
 
-Cookie 当前为会话级内存存储，重启应用后清空，不写入 SQLite 持久化文件。
+Cookie 保存在本地 SQLite 的 `cookies` 表中，随应用持久化；手动新增、服务端 `Set-Cookie` 下发、删除和清空都会同步写入数据库，重启应用后保留。
+
+### 敏感信息脱敏
+
+对 Authorization、Cookie、Token、密码、密钥等敏感凭证字段，界面默认以密码掩码显示（真实值仍保留在内存与本地存储中，不影响发送、保存和重放）；开关位于「设置 → 敏感信息掩码」，可按需关闭。
 
 ## 批量运行参数文件示例
 
@@ -388,7 +395,7 @@ order_sn_list
 前端通过 Tauri `invoke` 调用 Rust 命令，主要命令包括：
 
 - 文件夹：`list_folders`、`create_folder`、`delete_folder`
-- 已保存请求：`list_saved`、`save_saved`、`delete_saved`、`set_favorite`、`list_favorites`
+- 已保存请求：`list_saved`、`save_saved`、`delete_saved`、`set_favorite`、`list_favorites`、`set_saved_tags`
 - 历史与示例：`list_history`、`get_history_response`、`list_examples`、`save_example`、`delete_example`、`clear_history`
 - Cookie：`list_cookies`、`set_cookie`、`delete_cookie`、`clear_cookies`
 - 导入导出：`import_history`、`export_backup_file`、`reveal_in_folder`
@@ -399,7 +406,7 @@ order_sn_list
 - 暂无团队云端同步、多人协作和接口共享能力。
 - 暂无 Mock Server、定时任务和 Webhook 触发能力。
 - OpenAPI / Swagger / Postman 导入覆盖常见路径、方法、参数和请求体，但未完整实现 OpenAPI 全量 Schema 校验。
-- Cookie 暂不持久化，也不维护跨会话的完整 Cookie Jar。
+- Cookie 已持久化到本地 SQLite，但仍为按 host/name 维护的轻量 Cookie Jar，不维护完整的跨域 Cookie 策略（Path、SameSite、过期时间等）。
 - WebSocket / SSE 受浏览器原生 API 限制，不能手动添加自定义请求头。
 - 前置脚本是轻量沙箱，不是完整 Node.js 运行时，危险系统能力已受限。
 

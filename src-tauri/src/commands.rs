@@ -40,6 +40,8 @@ pub struct SavedRequest {
     pub pre_script: String,
     #[serde(default)]
     pub tags: String,
+    #[serde(default)]
+    pub sign_config: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -144,6 +146,8 @@ pub struct SavedRequestInput {
     pub pre_script: String,
     #[serde(default = "default_json_array")]
     pub tags: String,
+    #[serde(default)]
+    pub sign_config: String,
 }
 
 fn default_json_array() -> String {
@@ -337,20 +341,21 @@ pub fn list_saved(
             asserts: row.get(13)?,
             pre_script: row.get(14)?,
             tags: row.get(15)?,
+            sign_config: row.get(16)?,
         })
     };
     // 归档 = 全部已保存请求（包含已收藏的，收藏只是额外标记，不影响归档）。
     match folder_id {
         Some(fid) => {
             let mut stmt = conn
-                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags FROM saved_requests WHERE folder_id = ?1 ORDER BY updated_at DESC")
+                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags, sign_config FROM saved_requests WHERE folder_id = ?1 ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt.query_map([fid], map_row).map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
         }
         None => {
             let mut stmt = conn
-                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags FROM saved_requests ORDER BY updated_at DESC")
+                .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags, sign_config FROM saved_requests ORDER BY updated_at DESC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -368,7 +373,7 @@ pub fn save_saved(
     if let Some(id) = input.id {
         let affected = conn
             .execute(
-                "UPDATE saved_requests SET name = ?2, method = ?3, url = ?4, headers = ?5, params = ?6, body = ?7, body_type = ?8, folder_id = ?9, is_favorite = ?10, updated_at = ?11, extracts = ?12, asserts = ?13, pre_script = ?14, tags = ?15 WHERE id = ?1",
+                "UPDATE saved_requests SET name = ?2, method = ?3, url = ?4, headers = ?5, params = ?6, body = ?7, body_type = ?8, folder_id = ?9, is_favorite = ?10, updated_at = ?11, extracts = ?12, asserts = ?13, pre_script = ?14, tags = ?15, sign_config = ?16 WHERE id = ?1",
                 (
                     &id,
                     &input.name,
@@ -385,6 +390,7 @@ pub fn save_saved(
                     &input.asserts,
                     &input.pre_script,
                     &input.tags,
+                    &input.sign_config,
                 ),
             )
             .map_err(|e| e.to_string())?;
@@ -394,7 +400,7 @@ pub fn save_saved(
         // 目标记录已不存在（例如刚被删除）：按新建处理，避免 UPDATE 0 行静默丢数据。
     }
     conn.execute(
-        "INSERT INTO saved_requests (name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        "INSERT INTO saved_requests (name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags, sign_config) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         (
             &input.name,
             &input.method,
@@ -411,6 +417,7 @@ pub fn save_saved(
             &input.asserts,
             &input.pre_script,
             &input.tags,
+            &input.sign_config,
         ),
     )
     .map_err(|e| e.to_string())?;
@@ -446,7 +453,7 @@ pub fn set_favorite(
 pub fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SavedRequest>, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
-        .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags FROM saved_requests WHERE is_favorite = 1 ORDER BY updated_at DESC")
+        .prepare("SELECT id, name, method, url, headers, params, body, body_type, folder_id, is_favorite, created_at, updated_at, extracts, asserts, pre_script, tags, sign_config FROM saved_requests WHERE is_favorite = 1 ORDER BY updated_at DESC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
@@ -467,6 +474,7 @@ pub fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SavedRequest>, S
                 asserts: row.get(13)?,
                 pre_script: row.get(14)?,
                 tags: row.get(15)?,
+                sign_config: row.get(16)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1114,6 +1122,24 @@ fn record_history(
     );
 }
 
+/// 计算普通摘要（MD5 / SHA-1 / SHA-256）并返回原始字节；HMAC-SHA256 由前端 Web Crypto 完成，不走此命令。
+#[tauri::command]
+pub fn compute_digest(algorithm: String, base: String) -> Result<Vec<u8>, String> {
+    let bytes = match algorithm.as_str() {
+        "md5" => md5::compute(base.as_bytes()).to_vec(),
+        "sha1" => {
+            use sha1::Digest as _;
+            sha1::Sha1::digest(base.as_bytes()).to_vec()
+        }
+        "sha256" => {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(base.as_bytes()).to_vec()
+        }
+        other => return Err(format!("unsupported digest algorithm: {other}")),
+    };
+    Ok(bytes)
+}
+
 #[tauri::command]
 pub fn cancel_request(state: State<'_, AppState>, request_id: u64) -> Result<bool, String> {
     let map = state.cancels.lock().map_err(|e| e.to_string())?;
@@ -1403,6 +1429,15 @@ fn default_content_type(body_type: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_digest_standard_vectors() {
+        let hex = |v: Vec<u8>| v.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+        assert_eq!(hex(compute_digest("md5".into(), "abc".into()).unwrap()), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(compute_digest("sha1".into(), "abc".into()).unwrap()), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hex(compute_digest("sha256".into(), "abc".into()).unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(compute_digest("md4".into(), "abc".into()).is_err());
+    }
 
     #[test]
     fn content_type_by_body_type() {

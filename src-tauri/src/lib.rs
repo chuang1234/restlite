@@ -65,6 +65,7 @@ pub fn run() {
             commands::reveal_in_folder,
             commands::send_request,
             commands::cancel_request,
+            commands::compute_digest,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run RestLite");

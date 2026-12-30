@@ -21,6 +21,35 @@ type ExtractType = 'json' | 'regex' | 'header' | 'status' | 'body'
 type AssertType = 'status' | 'json' | 'header' | 'contains' | 'regex' | 'time'
 type RequestMode = 'http' | 'ws' | 'sse'
 type ConnState = 'idle' | 'connecting' | 'open' | 'closed' | 'error'
+type SignParamJoin = 'raw' | 'kv' | 'kvAmp'
+type SignOutput = 'hex-lower' | 'hex-upper' | 'base64'
+type SignPlacement = 'header' | 'query'
+type SignSep = 'none' | 'newline' | 'amp' | 'colon'
+/** 签名算法：HMAC-SHA256（前端 Web Crypto）；其余为普通摘要，由 Rust 后端计算。 */
+type SignAlgorithm = 'hmac-sha256' | 'md5' | 'sha1' | 'sha256'
+
+interface SignConfig {
+  enabled: boolean
+  template: string
+  algorithm: SignAlgorithm
+  secret: string
+  appKey: string
+  apiName: string
+  includeParams: boolean
+  paramSort: 'key' | 'none'
+  paramJoin: SignParamJoin
+  includeBody: boolean
+  secretWrap: boolean
+  /** 各签名段（时间戳/前置段/参数段/body）之间的分隔符 */
+  segmentSep: SignSep
+  /** 是否把当前毫秒时间戳作为签名串前缀，并写入独立请求头 */
+  useTimestamp: boolean
+  /** 时间戳写入的请求头名（如 timestamp），留空则只参与签名不单独写头 */
+  timestampHeader: string
+  output: SignOutput
+  placement: SignPlacement
+  targetName: string
+}
 
 interface ConnMessage {
   direction: 'sent' | 'received' | 'system' | 'error'
@@ -71,6 +100,7 @@ interface RequestTab {
   extractRules: ExtractRule[]
   assertRules: AssertRule[]
   preScript: string
+  signConfig: SignConfig
   tags: string[]
   inFlightId: number | null
   response: HttpResponse | null
@@ -94,7 +124,7 @@ interface AppSettings {
   maskSensitive: boolean
 }
 
-const APP_VERSION = '1.2.0'
+const APP_VERSION = '1.3.0'
 let updateInFlight = false
 
 type AvailableUpdate = NonNullable<Awaited<ReturnType<typeof checkForUpdate>>>
@@ -402,6 +432,7 @@ function createBlankTab(): RequestTab {
     extractRules: [],
     assertRules: [],
     preScript: '',
+    signConfig: defaultSignConfig(),
     tags: [],
     inFlightId: null,
     response: null,
@@ -447,6 +478,7 @@ function serializeTabForStorage(tab: RequestTab, stripFileData = false): Record<
     extractRules: tab.extractRules,
     assertRules: tab.assertRules,
     preScript: tab.preScript,
+    signConfig: tab.signConfig,
     tags: tab.tags,
   }
 }
@@ -536,6 +568,7 @@ function restoreTabsFromStorage(): RequestTab[] {
       extractRules: parseExtractRules(JSON.stringify(Array.isArray(t.extractRules) ? t.extractRules : [])),
       assertRules: parseAssertRules(JSON.stringify(Array.isArray(t.assertRules) ? t.assertRules : [])),
       preScript: typeof t.preScript === 'string' ? t.preScript : '',
+      signConfig: normalizeSignConfig(t.signConfig),
       tags: Array.isArray(t.tags) ? t.tags.filter((x: unknown) => typeof x === 'string') : [],
     })
   })
@@ -946,6 +979,412 @@ function resolveVars(input: string, extraVars?: Map<string, string>): string {
   return out
 }
 
+// ---------- 签名（HMAC-SHA256 / MD5 / SHA-1 / SHA-256 摘要） ----------
+
+function defaultSignConfig(): SignConfig {
+  return {
+    enabled: false,
+    template: 'custom',
+    algorithm: 'hmac-sha256',
+    secret: '',
+    appKey: '',
+    apiName: '',
+    includeParams: true,
+    paramSort: 'key',
+    paramJoin: 'raw',
+    includeBody: true,
+    secretWrap: false,
+    segmentSep: 'none',
+    useTimestamp: false,
+    timestampHeader: '',
+    output: 'hex-lower',
+    placement: 'header',
+    targetName: 'sign',
+  }
+}
+
+/** 预置签名模板：只覆盖拼接规则与输出编码，保留用户填写的 secret / appKey / apiName / 目标名。 */
+const SIGN_TEMPLATES: Array<{ id: string; label: string; hint: string; patch: Partial<SignConfig> }> = [
+  {
+    id: 'lazada-wrap',
+    label: '中台 HMAC·密钥首尾包裹（小写）',
+    hint: 'base = secret + apiName + 排序参数(直连) + body + secret；HMAC-SHA256，小写 hex。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      appKey: '',
+      apiName: '',
+      includeParams: true,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: true,
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'sort-upper',
+    label: '中台 HMAC·排序拼接（大写）',
+    hint: 'base = apiName + 排序参数(直连) + body；不包裹 secret；HMAC-SHA256，大写 hex。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      includeParams: true,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: false,
+      output: 'hex-upper',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'appkey-body',
+    label: 'AppKey + Body HMAC（小写）',
+    hint: 'base = appKey + body；不拼参数；HMAC-SHA256，小写 hex。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      includeParams: false,
+      includeBody: true,
+      secretWrap: false,
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'ts-body-newline',
+    label: '时间戳前缀 + Body（换行分隔）',
+    hint: 'base = 毫秒时间戳 + 换行 + body；时间戳同时写入独立请求头；不拼参数、不包裹 secret；HMAC-SHA256，小写 hex。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      appKey: '',
+      apiName: '',
+      includeParams: false,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: false,
+      segmentSep: 'newline',
+      useTimestamp: true,
+      timestampHeader: 'timestamp',
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'ts-body-base64',
+    label: '时间戳 + Body（Base64 输出）',
+    hint: 'base = 毫秒时间戳 + 换行 + body；不拼参数、不包裹 secret；HMAC-SHA256，结果做 Base64 编码。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      appKey: '',
+      apiName: '',
+      includeParams: false,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: false,
+      segmentSep: 'newline',
+      useTimestamp: true,
+      timestampHeader: 'timestamp',
+      output: 'base64',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'timestamp-appkey-body-amp',
+    label: '时间戳 + AppKey + Body（& 连接）',
+    hint: 'base = 毫秒时间戳 + & + AppKey + & + body；AppKey 在上方填写；不拼参数、不包裹 secret；HMAC-SHA256，小写 hex。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      apiName: '',
+      includeParams: false,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: false,
+      segmentSep: 'amp',
+      useTimestamp: true,
+      timestampHeader: 'timestamp',
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'params-kv-amp-only',
+    label: '查询参数字典序签名（k=v&k=v，不含 Body）',
+    hint: 'base = 按 key 字典序排列的查询参数（k=v 以 & 连接）；不拼时间戳、不拼 body、不包裹 secret；HMAC-SHA256，小写 hex。适合 GET 类纯参数接口。',
+    patch: {
+      algorithm: 'hmac-sha256',
+      appKey: '',
+      apiName: '',
+      includeParams: true,
+      paramSort: 'key',
+      paramJoin: 'kvAmp',
+      includeBody: false,
+      secretWrap: false,
+      segmentSep: 'none',
+      useTimestamp: false,
+      timestampHeader: '',
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'md5-params-wrap',
+    label: 'MD5·字典序参数 + 首尾 Secret（小写）',
+    hint: 'base = 首尾 Secret 包裹的字典序参数串（k=v&k=v）；MD5 摘要，小写 hex。适合参数字典序 + 密钥拼接的老接口。',
+    patch: {
+      algorithm: 'md5',
+      appKey: '',
+      apiName: '',
+      includeParams: true,
+      paramSort: 'key',
+      paramJoin: 'kvAmp',
+      includeBody: false,
+      secretWrap: true,
+      segmentSep: 'none',
+      useTimestamp: false,
+      timestampHeader: '',
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'sha1-ts-body-newline',
+    label: 'SHA-1·时间戳 + Body（换行分隔）',
+    hint: 'base = 毫秒时间戳 + 换行 + body；不拼参数、不包裹 secret；SHA-1 摘要，小写 hex。',
+    patch: {
+      algorithm: 'sha1',
+      appKey: '',
+      apiName: '',
+      includeParams: false,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: false,
+      segmentSep: 'newline',
+      useTimestamp: true,
+      timestampHeader: 'timestamp',
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'sha256-appkey-body',
+    label: 'SHA-256 摘要·AppKey + Body（小写）',
+    hint: 'base = AppKey + body；AppKey 在上方填写；不拼参数、不包裹 secret；SHA-256 普通摘要（非 HMAC），小写 hex。',
+    patch: {
+      algorithm: 'sha256',
+      apiName: '',
+      includeParams: false,
+      paramSort: 'key',
+      paramJoin: 'raw',
+      includeBody: true,
+      secretWrap: false,
+      segmentSep: 'none',
+      useTimestamp: false,
+      timestampHeader: '',
+      output: 'hex-lower',
+      placement: 'header',
+      targetName: 'sign',
+    },
+  },
+  {
+    id: 'custom',
+    label: '自定义拼接',
+    hint: '按下方规则自行调整拼接顺序、参数格式与输出编码。',
+    patch: {},
+  },
+]
+
+function normalizeSignConfig(raw: unknown): SignConfig {
+  const base = defaultSignConfig()
+  if (raw == null) return base
+  let obj: any = raw
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw)
+    } catch {
+      return base
+    }
+  }
+  if (!obj || typeof obj !== 'object') return base
+  const joinAllowed: SignParamJoin[] = ['raw', 'kv', 'kvAmp']
+  const outputAllowed: SignOutput[] = ['hex-lower', 'hex-upper', 'base64']
+  const placementAllowed: SignPlacement[] = ['header', 'query']
+  const sepAllowed: SignSep[] = ['none', 'newline', 'amp', 'colon']
+  const algoAllowed: SignAlgorithm[] = ['hmac-sha256', 'md5', 'sha1', 'sha256']
+  return {
+    enabled: obj.enabled === true,
+    template: typeof obj.template === 'string' && obj.template ? obj.template : 'custom',
+    algorithm: algoAllowed.includes(obj.algorithm) ? obj.algorithm : 'hmac-sha256',
+    secret: typeof obj.secret === 'string' ? obj.secret : '',
+    appKey: typeof obj.appKey === 'string' ? obj.appKey : '',
+    apiName: typeof obj.apiName === 'string' ? obj.apiName : '',
+    includeParams: obj.includeParams !== false,
+    paramSort: obj.paramSort === 'none' ? 'none' : 'key',
+    paramJoin: joinAllowed.includes(obj.paramJoin) ? obj.paramJoin : 'raw',
+    includeBody: obj.includeBody !== false,
+    secretWrap: obj.secretWrap === true,
+    segmentSep: sepAllowed.includes(obj.segmentSep) ? obj.segmentSep : 'none',
+    useTimestamp: obj.useTimestamp === true,
+    timestampHeader: typeof obj.timestampHeader === 'string' ? obj.timestampHeader : '',
+    output: outputAllowed.includes(obj.output) ? obj.output : 'hex-lower',
+    placement: placementAllowed.includes(obj.placement) ? obj.placement : 'header',
+    targetName: typeof obj.targetName === 'string' && obj.targetName.trim() ? obj.targetName : 'sign',
+  }
+}
+
+function applySignTemplate(cfg: SignConfig, templateId: string): SignConfig {
+  const tpl = SIGN_TEMPLATES.find((t) => t.id === templateId) ?? SIGN_TEMPLATES[SIGN_TEMPLATES.length - 1]
+  return { ...cfg, template: tpl.id, ...tpl.patch }
+}
+
+async function hmacSha256Buffer(secret: string, base: string): Promise<ArrayBuffer> {
+  const enc = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  return crypto.subtle.sign('HMAC', key, enc.encode(base))
+}
+
+function bufferToHex(buf: ArrayBuffer, upper: boolean): string {
+  const bytes = new Uint8Array(buf)
+  let s = ''
+  for (const b of bytes) s += b.toString(16).padStart(2, '0')
+  return upper ? s.toUpperCase() : s
+}
+
+function bufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf)
+  let bin = ''
+  bytes.forEach((b) => (bin += String.fromCharCode(b)))
+  return btoa(bin)
+}
+
+/** 按算法返回签名原始字节：HMAC-SHA256 走前端 Web Crypto；其余普通摘要走 Rust 后端。普通摘要的 Secret 已由拼接规则包进待签串，不作为 HMAC 密钥。 */
+async function computeSignBuffer(algorithm: SignAlgorithm, secret: string, base: string): Promise<ArrayBuffer> {
+  if (algorithm === 'hmac-sha256') return hmacSha256Buffer(secret, base)
+  const bytes = await api.computeDigest(algorithm, base)
+  return new Uint8Array(bytes).buffer
+}
+
+function upsertKvRow(rows: KvRow[], name: string, value: string) {
+  const hit = rows.find(([k]) => k.trim().toLowerCase() === name.toLowerCase())
+  if (hit) {
+    hit[1] = value
+    hit[2] = true
+  } else {
+    rows.push([name, value, true])
+  }
+}
+
+/** 按配置把当前请求的参数 / 体拼成待签名串；所有占位符先完成变量替换。timestamp 为发送时生成的毫秒时间戳。 */
+function buildSignBaseString(
+  cfg: SignConfig,
+  src: PayloadSource,
+  extraVars?: Map<string, string>,
+  timestamp?: string,
+): string {
+  const resolve = (s: string) => resolveVars(s ?? '', extraVars)
+  const parts: string[] = []
+  if (cfg.useTimestamp && timestamp) parts.push(timestamp)
+  const prefix = `${resolve(cfg.appKey)}${resolve(cfg.apiName)}`
+  if (prefix) parts.push(prefix)
+  if (cfg.includeParams) {
+    const rows = src.params
+      .filter(([k, , en]) => en)
+      .map(([k, v]) => [resolve(k).trim(), resolve(v)] as [string, string])
+      .filter(([k, v]) => k || v)
+    if (cfg.paramSort === 'key') rows.sort((a, b) => a[0].localeCompare(b[0]))
+    let seg = ''
+    if (cfg.paramJoin === 'kv') seg = rows.map(([k, v]) => `${k}=${v}`).join('')
+    else if (cfg.paramJoin === 'kvAmp') seg = rows.map(([k, v]) => `${k}=${v}`).join('&')
+    else seg = rows.map(([k, v]) => `${k}${v}`).join('')
+    if (seg) parts.push(seg)
+  }
+  if (cfg.includeBody && src.body) parts.push(resolve(src.body))
+  const sepMap: Record<SignSep, string> = { none: '', newline: '\n', amp: '&', colon: ':' }
+  let base = parts.join(sepMap[cfg.segmentSep])
+  const secret = resolve(cfg.secret)
+  if (cfg.secretWrap) base = `${secret}${base}${secret}`
+  return base
+}
+
+/** 根据当前签名配置生成可读的计算逻辑步骤，供鉴权弹窗预览展示。 */
+function describeSignLogic(cfg: SignConfig, src: PayloadSource): string[] {
+  const parts: string[] = []
+  if (cfg.useTimestamp) parts.push('毫秒时间戳')
+  if (cfg.appKey.trim() || cfg.apiName.trim()) parts.push('AppKey / API 名')
+  if (cfg.includeParams) {
+    const sort = cfg.paramSort === 'key' ? '按 key 字典序排序' : '保持原序'
+    const join =
+      cfg.paramJoin === 'kv' ? 'key=value' : cfg.paramJoin === 'kvAmp' ? 'key=value 以 & 连接' : 'key+value 直连'
+    parts.push(`查询参数（${sort}，${join}）`)
+  }
+  if (cfg.includeBody && src.body) parts.push('请求体')
+  const sepLabel: Record<SignSep, string> = { none: '直连（无分隔符）', newline: '换行 \\n', amp: '以 & 连接', colon: '以 : 连接' }
+  const outputLabel: Record<SignOutput, string> = { 'hex-lower': '小写 HEX', 'hex-upper': '大写 HEX', base64: 'Base64' }
+  const algoLabel: Record<SignAlgorithm, string> = {
+    'hmac-sha256': 'HMAC-SHA256（UTF-8 编码）',
+    md5: 'MD5 摘要（UTF-8 编码）',
+    sha1: 'SHA-1 摘要（UTF-8 编码）',
+    sha256: 'SHA-256 摘要（UTF-8 编码）',
+  }
+  const isHmac = cfg.algorithm === 'hmac-sha256'
+  const secretLine = isHmac
+    ? cfg.secretWrap
+      ? 'Secret 处理：作为 HMAC 密钥，且待签名串首尾各包裹一次 Secret'
+      : 'Secret 处理：作为 HMAC 密钥，不拼入待签名串'
+    : cfg.secretWrap
+      ? 'Secret 处理：拼在待签名串首尾各一次（普通摘要，Secret 不作密钥）'
+      : 'Secret 处理：不参与待签名串（普通摘要，Secret 不作密钥）'
+  const name = cfg.targetName.trim() || 'sign'
+  const placement = cfg.placement === 'header' ? `请求头 ${name}` : `查询参数 ${name}`
+  return [
+    `待签名串组成：${parts.length ? parts.join('、') : '（当前无参与段）'}，段间${sepLabel[cfg.segmentSep]}`,
+    secretLine,
+    `签名算法：${algoLabel[cfg.algorithm]}`,
+    `输出编码：${outputLabel[cfg.output]}`,
+    `签名投放：${placement}`,
+  ]
+}
+
+/** 发送前根据签名配置计算签名，并把签名写入请求头或查询参数。 */
+async function applySignConfig(
+  cfg: SignConfig | undefined,
+  src: PayloadSource,
+  extraVars?: Map<string, string>,
+): Promise<void> {
+  if (!cfg || !cfg.enabled) return
+  const secret = resolveVars(cfg.secret, extraVars)
+  const needSecret = cfg.algorithm === 'hmac-sha256' || cfg.secretWrap
+  if (needSecret && !secret) throw new Error('签名已启用，但 AppSecret 为空')
+  const timestamp = cfg.useTimestamp ? Date.now().toString() : ''
+  const base = buildSignBaseString(cfg, src, extraVars, timestamp)
+  const buf = await computeSignBuffer(cfg.algorithm, secret, base)
+  const sign =
+    cfg.output === 'base64' ? bufferToBase64(buf) : bufferToHex(buf, cfg.output === 'hex-upper')
+  if (cfg.useTimestamp && cfg.timestampHeader.trim()) {
+    upsertKvRow(src.headers, cfg.timestampHeader.trim(), timestamp)
+  }
+  const name = resolveVars(cfg.targetName, extraVars).trim() || 'sign'
+  upsertKvRow(cfg.placement === 'query' ? src.params : src.headers, name, sign)
+}
+
 /** 执行请求前置脚本（异步沙箱，提供 request / env / log，可读写当前环境变量） */
 async function runPreScript(
   script: string,
@@ -1178,6 +1617,8 @@ const SENSITIVE_KEY_PATTERNS: RegExp[] = [
   /^auth$/,
   /^signature$/,
   /^sign(ature)?$/,
+  /^x[-_]?sign$/,
+  /^sign[-_]?/,
   /token|secret|password|passwd|pwd|apikey|api[-_]?key|credential/,
 ]
 
@@ -2724,6 +3165,19 @@ function updateSendButton(tab: RequestTab = activeTab()) {
     btn.title = '发送请求（Ctrl+Enter）'
   }
   btn.disabled = false
+  syncAuthBtn(tab)
+}
+
+function syncAuthBtn(tab: RequestTab = activeTab()) {
+  const btn = $('auth-btn') as HTMLButtonElement
+  const hasAuthHeader = tab.headers.some(([k, , en]) => en && /^authorization$/i.test(k.trim()))
+  const signOn = tab.signConfig?.enabled === true
+  btn.classList.toggle('has-auth', hasAuthHeader || signOn)
+  btn.title = signOn
+    ? '已启用签名（HMAC / 摘要，发送时按当前请求动态计算）'
+    : hasAuthHeader
+      ? '已设置 Authorization 请求头'
+      : '快速设置 Authorization 请求头'
 }
 
 function connStatusText(state: ConnState): string {
@@ -3071,6 +3525,7 @@ function loadFromSaved(item: SavedRequest) {
   tab.extractRules = parseExtractRules(item.extracts)
   tab.assertRules = parseAssertRules(item.asserts)
   tab.preScript = item.pre_script || ''
+  tab.signConfig = normalizeSignConfig(item.sign_config)
   tab.tags = parseTags(item.tags)
   tab.response = null
   tab.assertResults = null
@@ -3113,6 +3568,7 @@ async function loadFromHistory(entry: HistoryEntry, forceNew = false) {
   tab.extractRules = []
   tab.assertRules = []
   tab.preScript = ''
+  tab.signConfig = defaultSignConfig()
   tab.response = null
   tab.assertResults = null
   tab.extractSummary = ''
@@ -3393,10 +3849,12 @@ async function onSend() {
   }
   const rawSource = buildSourceFromDom()
   if (!rawSource) return
+  rawSource.body = compactJsonBody(rawSource.bodyType, rawSource.body)
   updateActiveTabDraft()
   let payload: SendRequestInput
   try {
     const scripted = await runPreScript(tab.preScript || '', rawSource)
+    await applySignConfig(tab.signConfig, scripted.source)
     payload = buildRequestPayload(scripted.source)
     if (scripted.logs.length) {
       const last = scripted.logs.slice(-3).join(' · ')
@@ -4835,6 +5293,17 @@ function showToast(message: string, kind: 'info' | 'success' | 'error' = 'info')
   }, 2200)
 }
 
+/** 发送/签名前规范化 JSON body：合法 JSON 紧凑化为单行（去掉换行与美化空格）；非法 JSON 或非 JSON 类型保持原文。规避服务端按 readLine 读 body 丢换行导致的验签不一致。 */
+function compactJsonBody(bodyType: string, body: string): string {
+  if (!body) return body
+  if (bodyType !== 'json') return body
+  try {
+    return JSON.stringify(JSON.parse(body))
+  } catch {
+    return body
+  }
+}
+
 function tryFormatJson(text: string): { ok: true; value: string } | { ok: false; error: string } {
   try {
     return { ok: true, value: JSON.stringify(JSON.parse(text), null, 2) }
@@ -4976,9 +5445,11 @@ async function snippetRequestFromCurrentRequest(): Promise<SnippetRequest | null
   }
   const rawSource = buildSourceFromDom()
   if (!rawSource) return null
+  rawSource.body = compactJsonBody(rawSource.bodyType, rawSource.body)
 
   try {
     const scripted = await runPreScript(tab.preScript || '', rawSource)
+    await applySignConfig(tab.signConfig, scripted.source)
     const payload = buildRequestPayload(scripted.source)
     return snippetRequestFromPayload(payload)
   } catch (e) {
@@ -5311,6 +5782,7 @@ async function persistDraft(name: string, folderId: number | null = activeTab().
     asserts,
     pre_script: preScript,
     tags: JSON.stringify(tags),
+    sign_config: JSON.stringify(tab.signConfig),
   })
   tab.preScript = preScript
   tab.tags = tags
@@ -5659,14 +6131,18 @@ function setAuthHeader(value: string) {
 }
 
 function openAuthModal() {
+  const tab = activeTab()
+  const currentSign = normalizeSignConfig(tab.signConfig)
   const existing = findAuthRow()
   const current = existing?.valInput.value.trim() ?? ''
-  let initialType: 'none' | 'bearer' | 'basic' | 'apikey' | 'custom' = 'none'
+  let initialType: 'none' | 'bearer' | 'basic' | 'apikey' | 'custom' | 'hmac' = 'none'
   let token = ''
   let username = ''
   let password = ''
   let headerName = existing?.keyInput.value.trim() || 'X-API-Key'
-  if (/^bearer\s+/i.test(current)) {
+  if (currentSign.enabled) {
+    initialType = 'hmac'
+  } else if (/^bearer\s+/i.test(current)) {
     initialType = 'bearer'
     token = current.replace(/^bearer\s+/i, '').trim()
   } else if (/^basic\s+/i.test(current)) {
@@ -5695,12 +6171,102 @@ function openAuthModal() {
   let passLabel!: HTMLElement
   let headerNameLabel!: HTMLElement
 
+  let hmacBox!: HTMLElement
+  let hmacTpl!: HTMLSelectElement
+  let hmacTplHint!: HTMLElement
+  let algoSel!: HTMLSelectElement
+  let secretInput!: HTMLInputElement
+  let appKeyInput!: HTMLInputElement
+  let apiNameInput!: HTMLInputElement
+  let includeParamsChk!: HTMLInputElement
+  let paramSortChk!: HTMLInputElement
+  let paramJoinSel!: HTMLSelectElement
+  let includeBodyChk!: HTMLInputElement
+  let secretWrapChk!: HTMLInputElement
+  let signSepSel!: HTMLSelectElement
+  let timestampChk!: HTMLInputElement
+  let timestampHeaderInput!: HTMLInputElement
+  let previewWrap!: HTMLElement
+  let previewLogic!: HTMLElement
+  let previewBase!: HTMLTextAreaElement
+  let previewSign!: HTMLElement
+  let onPreview: () => void = () => {}
+  let outputSel!: HTMLSelectElement
+  let placementSel!: HTMLSelectElement
+  let targetNameInput!: HTMLInputElement
+
+  const makeSelect = (options: Array<[string, string]>, value: string): HTMLSelectElement => {
+    const s = document.createElement('select')
+    s.className = 'modal-select'
+    options.forEach(([v, l]) => {
+      const o = document.createElement('option')
+      o.value = v
+      o.textContent = l
+      s.appendChild(o)
+    })
+    s.value = value
+    return s
+  }
+
+  const readHmacFromControls = (): SignConfig => ({
+    enabled: true,
+    template: hmacTpl.value,
+    algorithm: (['hmac-sha256', 'md5', 'sha1', 'sha256'] as SignAlgorithm[]).includes(algoSel.value as SignAlgorithm)
+      ? (algoSel.value as SignAlgorithm)
+      : 'hmac-sha256',
+    secret: secretInput.value,
+    appKey: appKeyInput.value,
+    apiName: apiNameInput.value,
+    includeParams: includeParamsChk.checked,
+    paramSort: paramSortChk.checked ? 'key' : 'none',
+    paramJoin: (['raw', 'kv', 'kvAmp'] as SignParamJoin[]).includes(paramJoinSel.value as SignParamJoin)
+      ? (paramJoinSel.value as SignParamJoin)
+      : 'raw',
+    includeBody: includeBodyChk.checked,
+    secretWrap: secretWrapChk.checked,
+    segmentSep: (['none', 'newline', 'amp', 'colon'] as SignSep[]).includes(signSepSel.value as SignSep)
+      ? (signSepSel.value as SignSep)
+      : 'none',
+    useTimestamp: timestampChk.checked,
+    timestampHeader: timestampHeaderInput.value,
+    output: (['hex-lower', 'hex-upper', 'base64'] as SignOutput[]).includes(outputSel.value as SignOutput)
+      ? (outputSel.value as SignOutput)
+      : 'hex-lower',
+    placement: (['header', 'query'] as SignPlacement[]).includes(placementSel.value as SignPlacement)
+      ? (placementSel.value as SignPlacement)
+      : 'header',
+    targetName: targetNameInput.value,
+  })
+
+  const writeHmacToControls = (cfg: SignConfig) => {
+    hmacTpl.value = cfg.template
+    algoSel.value = cfg.algorithm
+    secretInput.value = cfg.secret
+    appKeyInput.value = cfg.appKey
+    apiNameInput.value = cfg.apiName
+    includeParamsChk.checked = cfg.includeParams
+    paramSortChk.checked = cfg.paramSort === 'key'
+    paramJoinSel.value = cfg.paramJoin
+    includeBodyChk.checked = cfg.includeBody
+    secretWrapChk.checked = cfg.secretWrap
+    signSepSel.value = cfg.segmentSep
+    timestampChk.checked = cfg.useTimestamp
+    timestampHeaderInput.value = cfg.timestampHeader
+    outputSel.value = cfg.output
+    placementSel.value = cfg.placement
+    targetNameInput.value = cfg.targetName
+    const tpl = SIGN_TEMPLATES.find((t) => t.id === cfg.template)
+    hmacTplHint.textContent = tpl?.hint ?? ''
+  }
+
   const toggleFields = () => {
     const t = typeSel.value
-    tokenLabel.classList.toggle('hidden', t !== 'bearer' && t !== 'apikey' && t !== 'custom')
+    const isHmac = t === 'hmac'
+    hmacBox.classList.toggle('hidden', !isHmac)
+    tokenLabel.classList.toggle('hidden', isHmac || (t !== 'bearer' && t !== 'apikey' && t !== 'custom'))
     userLabel.classList.toggle('hidden', t !== 'basic')
     passLabel.classList.toggle('hidden', t !== 'basic')
-    headerNameLabel.classList.toggle('hidden', t !== 'apikey' && t !== 'custom')
+    headerNameLabel.classList.toggle('hidden', isHmac || (t !== 'apikey' && t !== 'custom'))
   }
 
   openModal({
@@ -5714,6 +6280,7 @@ function openAuthModal() {
         ['basic', 'Basic Auth'],
         ['apikey', 'API Key'],
         ['custom', '自定义请求头'],
+        ['hmac', '签名（HMAC / 摘要）'],
       ].forEach(([v, label]) => {
         const opt = document.createElement('option')
         opt.value = v
@@ -5747,26 +6314,242 @@ function openAuthModal() {
       userLabel = makeLabeled('用户名', userInput)
       passLabel = makeLabeled('密码', passInput)
       headerNameLabel = makeLabeled('请求头名称', headerNameInput)
-      body.append(makeLabeled('鉴权方式', typeSel), tokenLabel, userLabel, passLabel, headerNameLabel)
+
+      // HMAC-SHA256 签名配置区
+      hmacBox = document.createElement('div')
+      hmacBox.className = 'modal-sign-box'
+
+      hmacTpl = makeSelect(
+        SIGN_TEMPLATES.map((t) => [t.id, t.label] as [string, string]),
+        currentSign.template,
+      )
+      hmacTplHint = document.createElement('div')
+      hmacTplHint.className = 'modal-hint'
+
+      algoSel = makeSelect(
+        [
+          ['hmac-sha256', 'HMAC-SHA256'],
+          ['md5', 'MD5 摘要'],
+          ['sha1', 'SHA-1 摘要'],
+          ['sha256', 'SHA-256 摘要'],
+        ],
+        currentSign.algorithm,
+      )
+
+      secretInput = document.createElement('input')
+      secretInput.className = 'modal-input'
+      secretInput.type = 'password'
+      secretInput.placeholder = 'AppSecret（支持 {{变量}}）'
+      secretInput.value = currentSign.secret
+
+      appKeyInput = document.createElement('input')
+      appKeyInput.className = 'modal-input'
+      appKeyInput.placeholder = 'AppKey（可选，拼在待签名串最前面）'
+      appKeyInput.value = currentSign.appKey
+
+      apiNameInput = document.createElement('input')
+      apiNameInput.className = 'modal-input'
+      apiNameInput.placeholder = 'API 名 / 接口标识（可选，拼在 AppKey 之后）'
+      apiNameInput.value = currentSign.apiName
+
+      includeParamsChk = document.createElement('input')
+      includeParamsChk.type = 'checkbox'
+      includeParamsChk.checked = currentSign.includeParams
+      const includeParamsLabel = document.createElement('label')
+      includeParamsLabel.className = 'modal-check'
+      includeParamsLabel.append(includeParamsChk, Object.assign(document.createElement('span'), { textContent: '拼接查询参数' }))
+
+      paramSortChk = document.createElement('input')
+      paramSortChk.type = 'checkbox'
+      paramSortChk.checked = currentSign.paramSort === 'key'
+      const paramSortLabel = document.createElement('label')
+      paramSortLabel.className = 'modal-check'
+      paramSortLabel.append(paramSortChk, Object.assign(document.createElement('span'), { textContent: '参数按 key 字典序排序' }))
+
+      paramJoinSel = makeSelect(
+        [['raw', 'key+value 直连（无分隔符）'], ['kv', 'key=value 直连'], ['kvAmp', 'key=value 以 & 连接']],
+        currentSign.paramJoin,
+      )
+
+      includeBodyChk = document.createElement('input')
+      includeBodyChk.type = 'checkbox'
+      includeBodyChk.checked = currentSign.includeBody
+      const includeBodyLabel = document.createElement('label')
+      includeBodyLabel.className = 'modal-check'
+      includeBodyLabel.append(includeBodyChk, Object.assign(document.createElement('span'), { textContent: '拼接请求体' }))
+
+      secretWrapChk = document.createElement('input')
+      secretWrapChk.type = 'checkbox'
+      secretWrapChk.checked = currentSign.secretWrap
+      const secretWrapLabel = document.createElement('label')
+      secretWrapLabel.className = 'modal-check'
+      secretWrapLabel.append(secretWrapChk, Object.assign(document.createElement('span'), { textContent: '待签名串首尾各包裹一次 Secret' }))
+
+      signSepSel = makeSelect(
+        [['none', '直连（无分隔符）'], ['newline', '换行 \\n'], ['amp', '&'], ['colon', ':']],
+        currentSign.segmentSep,
+      )
+
+      timestampChk = document.createElement('input')
+      timestampChk.type = 'checkbox'
+      timestampChk.checked = currentSign.useTimestamp
+      const timestampLabel = document.createElement('label')
+      timestampLabel.className = 'modal-check'
+      timestampLabel.append(timestampChk, Object.assign(document.createElement('span'), { textContent: '加入当前毫秒时间戳作为签名前缀' }))
+
+      timestampHeaderInput = document.createElement('input')
+      timestampHeaderInput.className = 'modal-input'
+      timestampHeaderInput.placeholder = '时间戳写入的请求头名，如 timestamp（留空则只参与签名）'
+      timestampHeaderInput.value = currentSign.timestampHeader
+
+      outputSel = makeSelect(
+        [['hex-lower', '小写 HEX'], ['hex-upper', '大写 HEX'], ['base64', 'Base64']],
+        currentSign.output,
+      )
+
+      placementSel = makeSelect(
+        [['header', '放入请求头'], ['query', '放入查询参数']],
+        currentSign.placement,
+      )
+
+      targetNameInput = document.createElement('input')
+      targetNameInput.className = 'modal-input'
+      targetNameInput.placeholder = '签名投放位置名称，如 sign'
+      targetNameInput.value = currentSign.targetName
+
+      previewWrap = document.createElement('div')
+      previewWrap.className = 'sign-preview'
+      const previewTitle = document.createElement('div')
+      previewTitle.className = 'modal-label'
+      previewTitle.textContent = '签名预览（发送时按当前请求重新计算）'
+      previewLogic = document.createElement('div')
+      previewLogic.className = 'sign-preview-logic'
+      previewBase = document.createElement('textarea')
+      previewBase.className = 'modal-textarea sign-preview-base'
+      previewBase.readOnly = true
+      previewBase.rows = 4
+      previewBase.placeholder = '参与签名的原文（时间戳、参数、body 拼接结果）'
+      previewSign = document.createElement('div')
+      previewSign.className = 'sign-preview-sign'
+      previewWrap.append(previewTitle, previewLogic, previewBase, previewSign)
+
+      hmacBox.append(
+        makeLabeled('签名模板', hmacTpl),
+        hmacTplHint,
+        makeLabeled('签名算法', algoSel),
+        makeLabeled('AppSecret', secretInput),
+        makeLabeled('AppKey', appKeyInput),
+        makeLabeled('API 名', apiNameInput),
+        includeParamsLabel,
+        paramSortLabel,
+        makeLabeled('参数拼接格式', paramJoinSel),
+        includeBodyLabel,
+        secretWrapLabel,
+        makeLabeled('段落分隔符', signSepSel),
+        timestampLabel,
+        makeLabeled('时间戳头名', timestampHeaderInput),
+        makeLabeled('签名输出编码', outputSel),
+        makeLabeled('签名投放位置', placementSel),
+        makeLabeled('签名字段名', targetNameInput),
+        previewWrap,
+      )
+
+      body.append(makeLabeled('鉴权方式', typeSel), tokenLabel, userLabel, passLabel, headerNameLabel, hmacBox)
       const hint = document.createElement('div')
       hint.className = 'modal-hint'
-      hint.textContent = '应用后会写入请求头并随请求一起发送和保存；Cookie 会在本次会话内自动携带，可在设置中查看、新增或删除。'
+      hint.textContent = '签名在每次发送时按当前请求动态计算；其余鉴权方式应用后写入请求头并随请求一起发送和保存。'
       body.append(hint)
+
+      const refreshSignPreview = async () => {
+        const cfg = readHmacFromControls()
+        const bodyEl = $('body-input') as HTMLTextAreaElement
+        const bodyType = ($('body-type') as HTMLSelectElement).value
+        const src: PayloadSource = {
+          method: '',
+          url: '',
+          headers: [],
+          params: kvRowsAll($('params-rows')),
+          bodyType,
+          body: compactJsonBody(bodyType, bodyEl.value),
+          formFields: [],
+        }
+        const timestamp = cfg.useTimestamp ? Date.now().toString() : ''
+        const base = buildSignBaseString(cfg, src, undefined, timestamp)
+        previewLogic.textContent = ''
+        describeSignLogic(cfg, src).forEach((line) => {
+          const row = document.createElement('div')
+          row.textContent = line
+          previewLogic.append(row)
+        })
+        previewBase.value = base
+        const secret = resolveVars(cfg.secret)
+        const needSecret = cfg.algorithm === 'hmac-sha256' || cfg.secretWrap
+        if (needSecret && !secret) {
+          previewSign.textContent = 'AppSecret 未填写，暂不计算签名'
+          return
+        }
+        try {
+          const buf = await computeSignBuffer(cfg.algorithm, secret, base)
+          const sign = cfg.output === 'base64' ? bufferToBase64(buf) : bufferToHex(buf, cfg.output === 'hex-upper')
+          previewSign.textContent = `签名结果：${sign}`
+        } catch (e) {
+          previewSign.textContent = `签名计算失败：${e instanceof Error ? e.message : String(e)}`
+        }
+      }
+      onPreview = () => void refreshSignPreview()
+
+      const syncTimestampHeader = () => {
+        timestampHeaderInput.disabled = !timestampChk.checked
+      }
+      timestampChk.addEventListener('change', () => {
+        syncTimestampHeader()
+        onPreview()
+      })
+      syncTimestampHeader()
+      hmacTpl.addEventListener('change', () => {
+        writeHmacToControls(applySignTemplate(readHmacFromControls(), hmacTpl.value))
+        syncTimestampHeader()
+        onPreview()
+      })
+      secretInput.addEventListener('input', onPreview)
+      algoSel.addEventListener('change', onPreview)
+      appKeyInput.addEventListener('input', onPreview)
+      apiNameInput.addEventListener('input', onPreview)
+      targetNameInput.addEventListener('input', onPreview)
+      includeParamsChk.addEventListener('change', onPreview)
+      paramSortChk.addEventListener('change', onPreview)
+      paramJoinSel.addEventListener('change', onPreview)
+      includeBodyChk.addEventListener('change', onPreview)
+      secretWrapChk.addEventListener('change', onPreview)
+      signSepSel.addEventListener('change', onPreview)
+      timestampHeaderInput.addEventListener('input', onPreview)
+      outputSel.addEventListener('change', onPreview)
+      placementSel.addEventListener('change', onPreview)
+      const previewBodyEl = $('body-input') as HTMLTextAreaElement
+      previewBodyEl.addEventListener('input', onPreview)
+
       typeSel.addEventListener('change', toggleFields)
       toggleFields()
+      void refreshSignPreview()
+    },
+    onClose: () => {
+      const previewBodyEl = $('body-input') as HTMLTextAreaElement
+      if (previewBodyEl) previewBodyEl.removeEventListener('input', onPreview)
     },
     footer: (close) => [
       makeBtn('清除鉴权', 'btn-danger-soft', async () => {
         const row = findAuthRow()
-        if (!row) {
-          showToast('当前没有 Authorization 请求头', 'info')
+        if (!row && !currentSign.enabled) {
+          showToast('当前没有鉴权配置', 'info')
           return
         }
-        if (!(await confirmModal('清除鉴权', '确定清除 Authorization 请求头吗？'))) return
-        row.row.remove()
+        if (!(await confirmModal('清除鉴权', '确定清除当前鉴权配置吗？'))) return
+        if (row) row.row.remove()
+        tab.signConfig = { ...currentSign, enabled: false }
         updateActiveTabDraft()
+        syncAuthBtn(tab)
         close()
-        showToast('已清除 Authorization 请求头', 'success')
+        showToast('已清除鉴权', 'success')
       }),
       makeBtn('取消', 'btn-default', () => close()),
       makeBtn('应用', 'btn-primary', () => {
@@ -5774,11 +6557,29 @@ function openAuthModal() {
         if (t === 'none') {
           const row = findAuthRow()
           if (row) row.row.remove()
+          tab.signConfig = { ...currentSign, enabled: false }
           updateActiveTabDraft()
+          syncAuthBtn(tab)
           close()
-          showToast('已移除 Authorization 请求头', 'success')
+          showToast('已移除鉴权', 'success')
           return
         }
+        if (t === 'hmac') {
+          const cfg = readHmacFromControls()
+          if (!cfg.secret.trim()) {
+            showToast('请填写 AppSecret', 'error')
+            secretInput.focus()
+            return
+          }
+          tab.signConfig = cfg
+          updateActiveTabDraft()
+          syncAuthBtn(tab)
+          close()
+          showToast('已启用签名', 'success')
+          return
+        }
+        // 切换到其他鉴权方式时，关闭 HMAC 签名，避免两套鉴权同时生效
+        tab.signConfig = { ...currentSign, enabled: false }
         if (t === 'bearer') {
           const val = tokenInput.value.trim()
           if (!val) {
@@ -5814,6 +6615,7 @@ function openAuthModal() {
           setHeaderRow(name, val)
         }
         updateActiveTabDraft()
+        syncAuthBtn(tab)
         close()
         showToast('已更新 Authorization 请求头', 'success')
       }),
@@ -6088,7 +6890,7 @@ function openHelpModal() {
           title: '前置脚本',
           html: `<p>在「前置脚本」标签页编写发送前执行的脚本（支持 <code>await</code>），可以动态修改请求、读写当前环境变量并输出日志：</p>
             <pre>env.set('sign', 'abc')
-request.setHeader('X-Sign', env.get('sign'))
+request.setHeader('sign', env.get('sign'))
 request.url = request.url + '&from=script'
 // 也可以直接返回覆盖：return { url, method, headers, body }</pre>
             <ul>
@@ -7348,7 +8150,9 @@ function openBatchModal() {
       renderResults()
       try {
         const rawSource = buildSourceFromSaved(r.item)
+        rawSource.body = compactJsonBody(rawSource.bodyType, rawSource.body)
         const scripted = await runPreScript(r.item.pre_script || '', rawSource)
+        await applySignConfig(normalizeSignConfig(r.item.sign_config), scripted.source)
         const payload = buildRequestPayload(scripted.source)
         const reqId = requestSeq++
         currentReqId = reqId
@@ -7830,7 +8634,9 @@ function openBatchModal() {
       try {
         const extra = new Map<string, string>(Object.entries(entry.params))
         const rawSource = buildSourceFromSaved(item)
+        rawSource.body = compactJsonBody(rawSource.bodyType, rawSource.body)
         const scripted = await runPreScript(item.pre_script || '', rawSource, extra)
+        await applySignConfig(normalizeSignConfig(item.sign_config), scripted.source, extra)
         const payload = buildRequestPayload(scripted.source, extra)
         entry.request = {
           method: payload.method,
@@ -8437,6 +9243,7 @@ async function buildBackup(): Promise<string> {
         asserts: item.asserts ?? '[]',
         pre_script: item.pre_script ?? '',
         tags: item.tags ?? '[]',
+        sign_config: item.sign_config ?? '',
       })),
       history: allHistory.map((h) => ({
         method: h.method,
@@ -8524,6 +9331,7 @@ async function importBackup(raw: string): Promise<BackupRestoreResult> {
       asserts: typeof item.asserts === 'string' ? item.asserts : JSON.stringify(item.asserts ?? []),
       pre_script: typeof item.pre_script === 'string' ? item.pre_script : '',
       tags: tagsJson,
+      sign_config: typeof item.sign_config === 'string' ? item.sign_config : '',
     })
     savedCount++
   }

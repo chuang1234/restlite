@@ -32,6 +32,7 @@ export interface SavedRequest {
   asserts?: string
   pre_script?: string
   tags?: string
+  sign_config?: string
 }
 
 export interface HistoryEntry {
@@ -110,6 +111,7 @@ export interface SavedRequestInput {
   asserts?: string
   pre_script?: string
   tags?: string
+  sign_config?: string
 }
 
 export interface FormField {
@@ -202,4 +204,5 @@ export const api = {
   revealInFolder: (path: string) => invoke<void>('reveal_in_folder', { path }),
   sendRequest: (input: SendRequestInput) => invoke<HttpResponse>('send_request', { input }),
   cancelRequest: (requestId: number) => invoke<boolean>('cancel_request', { requestId }),
+  computeDigest: (algorithm: string, base: string) => invoke<number[]>('compute_digest', { algorithm, base }),
 }

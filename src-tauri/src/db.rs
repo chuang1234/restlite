@@ -30,6 +30,10 @@ pub fn open_db() -> Connection {
         "ALTER TABLE saved_requests ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE saved_requests ADD COLUMN sign_config TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     // 历史记录附带当次响应快照（旧库逐列补齐）
     let _ = conn.execute(
         "ALTER TABLE history ADD COLUMN response_status_text TEXT NOT NULL DEFAULT ''",
@@ -84,6 +88,7 @@ CREATE TABLE IF NOT EXISTS saved_requests (
     asserts TEXT NOT NULL DEFAULT '[]',
     pre_script TEXT NOT NULL DEFAULT '',
     tags TEXT NOT NULL DEFAULT '[]',
+    sign_config TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );

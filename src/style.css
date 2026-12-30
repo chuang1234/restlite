@@ -971,6 +971,12 @@ button:active {
   box-shadow: var(--shadow-sm);
 }
 
+.btn-default.has-auth {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
 .btn-link {
   background: none;
   color: var(--text-faint);
@@ -2032,6 +2038,53 @@ button:active {
   background: rgba(245, 74, 69, 0.18);
   border-color: var(--danger);
   box-shadow: 0 4px 14px rgba(245, 74, 69, 0.16);
+}
+
+.modal-sign-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.sign-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--inset);
+}
+
+.sign-preview .sign-preview-base {
+  min-height: 72px;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+
+.sign-preview-logic {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+
+.sign-preview-logic > div::before {
+  content: '· ';
+  color: var(--text-faint, var(--text-sub));
+}
+
+.sign-preview-sign {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--text-sub);
+  word-break: break-all;
+  line-height: 1.5;
 }
 
 .modal-label {

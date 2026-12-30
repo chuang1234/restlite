@@ -4,7 +4,7 @@
 
 RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试客户端，前端使用 **Vite + 原生 TypeScript**。目标是提供一个启动快、本地优先、界面简洁的轻量 API 调试工具，覆盖常用的请求调试、鉴权、环境变量、断言、变量提取、批量运行和报告导出场景。
 
-> 当前版本：`1.2.0`；当前安装包主要面向 Windows x64。
+> 当前版本：`1.3.0`；当前安装包主要面向 Windows x64。
 
 [仓库介绍](REPO_INTRO.md) · [发布记录](RELEASE_NOTES.md) · [许可证](LICENSE)
 
@@ -28,6 +28,7 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试�
 ### 鉴权与 Cookies
 
 - 支持无鉴权、Bearer Token、Basic Auth、API Key、自定义请求头。
+- **签名（HMAC / 摘要）**：算法可选 **HMAC-SHA256**、**MD5**、**SHA-1**、**SHA-256 普通摘要**；HMAC 的 Secret 作为 HMAC 密钥，普通摘要的 Secret 按拼接规则首尾包裹进待签名串（不作密钥）。可配置拼接模板——前置段（AppKey / API 名）、查询参数是否参与、按 key 字典序排序、参数格式（直连 / `k=v` / `k=v&k=v`）、是否拼接请求体、待签名串首尾是否包裹 Secret；段落之间可选直连 / 换行 `\n` / `&` / `:` 分隔；可在签名串最前面加入当前毫秒时间戳，并把同一时间戳写入独立的请求头（避免两处分别取值产生漂移）。输出支持小写 HEX、大写 HEX、Base64，签名可放入请求头或查询参数。内置「密钥首尾包裹（小写）」「排序拼接（大写）」「AppKey + Body」「时间戳前缀 + Body（换行分隔）」「时间戳 + Body（Base64 输出）」「时间戳 + AppKey + Body（& 连接）」「查询参数字典序签名（k=v&k=v，不含 Body）」「MD5·字典序参数 + 首尾 Secret（小写）」「SHA-1·时间戳 + Body（换行分隔）」「SHA-256 摘要·AppKey + Body（小写）」等常用模板，发送时按当前请求动态计算，支持变量占位。鉴权弹窗内提供**签名预览**：先用分步文字展示当前配置的签名计算逻辑（待签名串组成段与分隔符、Secret 是否包裹、算法、输出编码、签名投放位置），再实时显示参与签名的原文（时间戳、参数、body 拼接结果）与最终签名值，便于和服务端验签结果逐项对拍。JSON 请求体在发送和签名前会统一紧凑化为单行（合法 JSON 去除换行与美化空格，非法 JSON 保持原文），保证签名原文与实际传输字节一致，兼容按行读取 body 的服务端。
 - 鉴权信息会写入当前请求头，并随请求一起保存。
 - 服务端通过 `Set-Cookie` 下发的 Cookie 会自动携带。
 - 设置面板中可查看、新增、删除或清空 Cookie。
@@ -60,7 +61,7 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试�
 
 ```js
 env.set('sign', 'abc')
-request.setHeader('X-Sign', env.get('sign'))
+request.setHeader('sign', env.get('sign'))
 request.url = request.url + '&from=script'
 
 // 也可以直接返回覆盖对象
@@ -210,12 +211,12 @@ https://example.com/events?token={{token}}
 
 ```json
 {
-  "version": "1.2.0",
-  "notes": "本次更新包含全局变量、断言增强与历史复用。",
-  "pub_date": "2026-12-30T15:03:02+08:00",
+  "version": "1.3.0",
+  "notes": "本次更新包含签名鉴权引擎（HMAC / MD5 / SHA-1 / SHA-256）、签名预览与请求排序。",
+  "pub_date": "2026-12-30T17:34:50+08:00",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_1.2.0_x64_en-US.msi",
+      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_1.3.0_x64_en-US.msi",
       "signature": "<粘贴对应 .sig 文件的完整内容>"
     }
   }

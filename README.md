@@ -4,7 +4,7 @@
 
 RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试客户端，前端使用 **Vite + 原生 TypeScript**。目标是提供一个启动快、本地优先、界面简洁的轻量 API 调试工具，覆盖常用的请求调试、鉴权、环境变量、断言、变量提取、批量运行和报告导出场景。
 
-> 当前版本：`1.0.2`；当前安装包主要面向 Windows x64。
+> 当前版本：`1.0.3`；当前安装包主要面向 Windows x64。
 
 [仓库介绍](REPO_INTRO.md) · [发布记录](RELEASE_NOTES.md) · [许可证](LICENSE)
 
@@ -23,6 +23,7 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试�
 - 查询参数与请求头支持逐行启停，参数行可临时停用而不删除。
 - 请求超时、自动跟随重定向、代理地址、自签/无效证书开关在设置中配置。
 - 请求发送过程中可再次点击发送按钮取消当前请求。
+- 「代码片段」按本次实际发送的请求生成 cURL、JavaScript fetch/axios、Python requests、Go net/http 片段；环境变量与动态变量会替换为真实值，支持语言切换与一键复制。
 
 ### 鉴权与 Cookies
 
@@ -196,12 +197,12 @@ https://example.com/events?token={{token}}
 
 ```json
 {
-  "version": "1.0.2",
-  "notes": "本次更新包含应用内更新能力与问题修复。",
-  "pub_date": "2026-12-29T16:00:00Z",
+  "version": "1.0.3",
+  "notes": "本次更新包含代码片段生成与问题修复。",
+  "pub_date": "2026-12-30T10:00:00+08:00",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_1.0.2_x64_en-US.msi",
+      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_1.0.3_x64_en-US.msi",
       "signature": "<粘贴对应 .sig 文件的完整内容>"
     }
   }

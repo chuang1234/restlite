@@ -1,12 +1,12 @@
-# RestLite 0.1.0 Release Notes
+# RestLite 1.0.3 Release Notes
 
 ## 发布标题
 
-**RestLite 0.1.0 — 首个桌面版 API 调试工具**
+**RestLite 1.0.3 — 代码片段生成与真实请求预览**
 
 ## 发布概览
 
-RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先桌面 API 调试工具。0.1.0 版本首次提供完整的本地请求调试界面，覆盖 HTTP 接口调试、鉴权与会话 Cookie、多环境变量、前置脚本、收藏分组、历史回看、断言与变量提取、批量运行、报告导出、导入备份，以及 WebSocket / SSE 长连接调试。
+RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先桌面 API 调试工具。当前版本提供完整的本地请求调试界面，覆盖 HTTP 接口调试、鉴权与会话 Cookie、多环境变量、前置脚本、收藏分组、历史回看、断言与变量提取、批量运行、报告导出、导入备份，以及 WebSocket / SSE 长连接调试。
 
 当前版本优先面向 **Windows x64** 桌面环境；所有请求记录、收藏、分组、历史、环境变量和设置均保存在本机，不主动上传云端。
 
@@ -14,8 +14,11 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先�
 
 | 产物 | 说明 |
 |---|---|
-| `RestLite_0.1.0_x64_en-US.msi` | Windows x64 MSI 安装包 |
+| `RestLite_1.0.3_x64_en-US.msi` | Windows x64 MSI 安装包，用于应用内更新 |
+| `RestLite_1.0.3_x64_en-US.msi.sig` | MSI 更新包签名文件 |
+| `latest.json` | Tauri 更新清单 |
 | `restlite.exe` | 便携可执行文件，可直接运行 |
+| `RestLite_1.0.3_x64-setup.exe` | 可选 NSIS 安装包 |
 
 > 发布前请基于最终提交重新执行 `npx tauri build`，确认附件为最新代码构建；如需校验安装包，可在 Windows PowerShell 中执行 `Get-FileHash <文件路径> -Algorithm SHA256`。
 
@@ -28,6 +31,7 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先�
 - 查询参数和请求头支持逐行启停，参数行可临时停用而不删除。
 - 支持请求超时、自动跟随重定向、代理地址、自签/无效证书开关。
 - 请求发送过程中可再次点击发送按钮取消当前请求。
+- 「代码片段」可按本次实际发送的请求生成 cURL、JavaScript fetch/axios、Python requests、Go net/http 片段；环境变量与动态变量会替换为真实值，并支持一键复制。
 
 ### 鉴权与会话 Cookie
 
@@ -106,7 +110,7 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先�
 
 ### MSI 安装包
 
-1. 下载 `RestLite_0.1.0_x64_en-US.msi`。
+1. 下载 `RestLite_1.0.3_x64_en-US.msi`。
 2. 双击安装包，按向导完成安装。
 3. 从开始菜单或安装目录启动 RestLite。
 
@@ -141,7 +145,7 @@ npx tauri build --bundles msi
 - 暂无团队云端同步、多人协作和接口共享能力。
 - 暂无 Mock Server、定时任务和 Webhook 触发能力。
 - OpenAPI / Swagger / Postman 导入覆盖常见路径、方法、参数和请求体，但未完整实现 OpenAPI 全量 Schema 校验。
-- WebSocket 当前仅支持文本消息，不支持手动设置子协议、二进制帧发送或自定义压缩选项。
+- WebSocket 当前仅支持文本消息，不支持手动设置子协议、二进制帧发送或自定义压缩选项；代码片段暂不覆盖 WebSocket / SSE 连接。
 - SSE 基于浏览器原生 EventSource，不支持自定义请求头、重连间隔或额外事件监听配置。
 - 前置脚本是轻量沙箱，不是完整 Node.js 运行时。
 

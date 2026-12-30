@@ -2,9 +2,9 @@
 
 ## GitHub About 一句话描述
 
-**中文：** 基于 Tauri、Rust、SQLite 与原生 TypeScript 的轻量本地优先 API 调试工具，支持 HTTP、WebSocket、SSE、环境变量、鉴权、断言、变量提取、批量运行与测试报告导出。
+**中文：** 基于 Tauri、Rust、SQLite 与原生 TypeScript 的轻量本地优先 API 调试工具，支持 HTTP、WebSocket、SSE、环境变量、鉴权、断言、变量提取、代码片段生成、批量运行与测试报告导出。
 
-**English：** A lightweight local-first API debug client built with Tauri, Rust, SQLite and native TypeScript. It supports HTTP, WebSocket, SSE, environment variables, auth, assertions, variable extraction, batch runs and test reports.
+**English：** A lightweight local-first API debug client built with Tauri, Rust, SQLite and native TypeScript. It supports HTTP, WebSocket, SSE, environment variables, auth, assertions, variable extraction, code snippet generation, batch runs and test reports.
 
 ## README 开头简介
 
@@ -50,6 +50,8 @@ request-debugging
 * 串联接口调用并从响应中提取变量，供后续请求使用。
 
 * 批量运行已保存请求或按参数文件逐批发送，导出 HTML、JUnit XML 或 JSON 报告。
+
+* 把当前 HTTP 请求转换为 cURL、JavaScript fetch/axios、Python requests 或 Go net/http 代码片段。
 
 * 查看 WebSocket 收发消息，或订阅 SSE 服务端推送事件。
 

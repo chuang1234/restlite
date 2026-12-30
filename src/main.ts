@@ -92,7 +92,7 @@ interface AppSettings {
   acceptInvalidCerts: boolean
 }
 
-const APP_VERSION = '1.0.2'
+const APP_VERSION = '1.0.3'
 let updateInFlight = false
 
 async function checkForUpdates(manual = false) {
@@ -4116,6 +4116,330 @@ async function onCopyInput() {
   showToast(ok ? '已复制入参' : '复制失败，请手动选择复制', ok ? 'success' : 'error')
 }
 
+// ---------- 代码片段生成 ----------
+
+type SnippetLang = 'curl' | 'fetch' | 'axios' | 'python' | 'go'
+
+interface SnippetRequest {
+  method: string
+  url: string
+  headers: Array<[string, string]>
+  bodyType: string
+  body: string
+  formFields: FormField[]
+}
+
+function snippetContentType(headers: Array<[string, string]>, bodyType: string): string | null {
+  if (headers.some(([k]) => k.toLowerCase() === 'content-type')) return null
+  if (bodyType === 'json') return 'application/json'
+  if (bodyType === 'text') return 'text/plain; charset=utf-8'
+  return null
+}
+
+function snippetRequestFromPayload(payload: SendRequestInput): SnippetRequest {
+  const headers = payload.headers.map(([k, v]) => [k.trim(), v] as [string, string])
+  const bodyType = payload.body_type || 'raw'
+  const body = payload.body ?? ''
+  const formFields = payload.form_data ?? []
+
+  const req: SnippetRequest = {
+    method: payload.method,
+    url: payload.url,
+    headers,
+    bodyType,
+    body,
+    formFields,
+  }
+  const contentType = snippetContentType(headers, bodyType)
+  if (contentType) req.headers = [...headers, ['Content-Type', contentType]]
+  return req
+}
+
+async function snippetRequestFromCurrentRequest(): Promise<SnippetRequest | null> {
+  const tab = activeTab()
+  if (tab.mode !== 'http') {
+    showToast('代码片段仅支持 HTTP 请求', 'error')
+    return null
+  }
+  const rawSource = buildSourceFromDom()
+  if (!rawSource) return null
+
+  try {
+    const scripted = await runPreScript(tab.preScript || '', rawSource)
+    const payload = buildRequestPayload(scripted.source)
+    return snippetRequestFromPayload(payload)
+  } catch (e) {
+    showToast(`前置脚本错误：${e instanceof Error ? e.message : String(e)}`, 'error')
+    return null
+  }
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+function jsObject(entries: Array<[string, string]>, level = 1): string {
+  if (!entries.length) return '{}'
+  const indent = '  '.repeat(level)
+  const childIndent = '  '.repeat(level + 1)
+  return `{\n${entries.map(([k, v]) => `${childIndent}${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(',\n')}\n${indent}}`
+}
+
+function pyObject(entries: Array<[string, string]>, level = 1): string {
+  if (!entries.length) return '{}'
+  const indent = '  '.repeat(level)
+  const childIndent = '  '.repeat(level + 1)
+  return `{\n${entries.map(([k, v]) => `${childIndent}${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(',\n')}\n${indent}}`
+}
+
+function tryParseJsonBody(body: string): unknown | undefined {
+  if (!body.trim()) return undefined
+  try {
+    return JSON.parse(body)
+  } catch {
+    return undefined
+  }
+}
+
+function generateCurl(req: SnippetRequest): string {
+  const lines = [`curl -X ${req.method} ${shellQuote(req.url)}`]
+  req.headers.forEach(([k, v]) => lines.push(`  -H ${shellQuote(`${k}: ${v}`)}`))
+
+  if (req.bodyType === 'form-data') {
+    req.formFields.forEach((f) => {
+      if (f.file_name) lines.push(`  -F ${shellQuote(`${f.key}=@${f.file_name}`)}`)
+      else if (f.key) lines.push(`  -F ${shellQuote(`${f.key}=${f.value}`)}`)
+    })
+  } else if (req.body.trim()) {
+    lines.push(`  --data-raw ${shellQuote(req.body)}`)
+  }
+  return lines.join(' \\\n')
+}
+
+function jsFormDecl(fields: FormField[]): string {
+  const lines = ['const form = new FormData()']
+  fields.forEach((f) => {
+    if (f.file_name) {
+      const fileType = f.file_type || 'application/octet-stream'
+      lines.push(
+        `form.append(${JSON.stringify(f.key)}, new File(["<binary placeholder>"], ${JSON.stringify(
+          f.file_name,
+        )}, { type: ${JSON.stringify(fileType)} })))`,
+      )
+    } else if (f.key) {
+      lines.push(`form.append(${JSON.stringify(f.key)}, ${JSON.stringify(f.value)})`)
+    }
+  })
+  return `${lines.join('\n')}\nconst data = form`
+}
+
+function jsBody(req: SnippetRequest): string {
+  if (req.bodyType === 'form-data') return jsFormDecl(req.formFields)
+  const parsed = tryParseJsonBody(req.body)
+  if (parsed !== undefined && req.bodyType === 'json') {
+    return `JSON.stringify(${JSON.stringify(parsed, null, 2)})`
+  }
+  return JSON.stringify(req.body)
+}
+
+function generateFetch(req: SnippetRequest): string {
+  const init: string[] = [`  method: ${JSON.stringify(req.method)}`]
+  if (req.headers.length) init.push(`  headers: ${jsObject(req.headers, 1)}`)
+
+  let bodyDecl = ''
+  if (req.bodyType === 'form-data') {
+    bodyDecl = jsBody(req)
+    init.push('  body: data')
+  } else if (req.body.trim()) {
+    init.push(`  body: ${jsBody(req)}`)
+  }
+
+  const initObj = `{\n${init.join(',\n')}\n}`
+  return `${bodyDecl ? `${bodyDecl}\n\n` : ''}const response = await fetch(${JSON.stringify(req.url)}, ${initObj})\nconst data = await response.json()`
+}
+
+function generateAxios(req: SnippetRequest): string {
+  const options: string[] = [`  method: ${JSON.stringify(req.method)}`, `  url: ${JSON.stringify(req.url)}`]
+  if (req.headers.length) options.push(`  headers: ${jsObject(req.headers, 1)}`)
+
+  let bodyDecl = ''
+  if (req.bodyType === 'form-data') {
+    bodyDecl = jsBody(req)
+    options.push('  data: data')
+  } else if (req.body.trim()) {
+    options.push(`  data: ${jsBody(req)}`)
+  }
+
+  const optionsObj = `{\n${options.join(',\n')}\n}`
+  return `import axios from 'axios'\n\n${bodyDecl ? `${bodyDecl}\n\n` : ''}const response = await axios.request(${optionsObj})\nconst result = response.data`
+}
+
+function generatePython(req: SnippetRequest): string {
+  const lines: string[] = ['import requests']
+  const args: string[] = []
+
+  if (req.headers.length) {
+    lines.push('', `headers = ${pyObject(req.headers, 0)}`)
+    args.push('headers=headers')
+  }
+
+  if (req.bodyType === 'form-data') {
+    const textFields = req.formFields.filter((f) => !f.file_name && f.key)
+    const fileFields = req.formFields.filter((f) => f.file_name)
+    if (textFields.length) {
+      lines.push('', `data = ${pyObject(textFields.map((f) => [f.key, f.value] as [string, string]), 0)}`)
+      args.push('data=data')
+    }
+    if (fileFields.length) {
+      const fileDict = `{\n${fileFields
+        .map((f) => `  ${JSON.stringify(f.key)}: open(${JSON.stringify(f.file_name || '')}, "rb")`)
+        .join(',\n')}\n}`
+      lines.push('', `files = ${fileDict}`)
+      args.push('files=files')
+    }
+  } else if (req.body.trim()) {
+    const parsed = tryParseJsonBody(req.body)
+    if (parsed !== undefined && req.bodyType === 'json') {
+      lines.push('', 'import json', `payload = json.loads(r'''${req.body.replace(/'''/g, "\\'")}''')`)
+      args.push('json=payload')
+    } else {
+      args.push(`data=${JSON.stringify(req.body)}`)
+    }
+  }
+
+  const method = req.method.toLowerCase()
+  const argsText = args.length ? `,\n  ${args.join(',\n  ')}` : ''
+  lines.push(
+    '',
+    `resp = requests.${method}(${JSON.stringify(req.url)}${argsText},\n  timeout=30,\n)`,
+    'print(resp.text)',
+  )
+  return lines.join('\n')
+}
+
+function generateGo(req: SnippetRequest): string {
+  const imports = new Set<string>(['net/http', 'time'])
+  const isForm = req.bodyType === 'form-data'
+  const hasFormFile = req.formFields.some((f) => f.file_name)
+  if (isForm) {
+    imports.add('bytes')
+    imports.add('io')
+    imports.add('mime/multipart')
+    if (hasFormFile) imports.add('strings')
+  } else {
+    imports.add('strings')
+  }
+
+  const importLines = [...imports].map((name) => `\t"${name}"`)
+  const code: string[] = [
+    'package main',
+    '',
+    'import (',
+    ...importLines,
+    ')',
+    '',
+    'func main() {',
+  ]
+
+  if (isForm) {
+    code.push('\tbody := &bytes.Buffer{}')
+    code.push('\twriter := multipart.NewWriter(body)')
+    req.formFields.forEach((f) => {
+      if (f.file_name) {
+        code.push(`\tpart, _ := writer.CreateFormFile(${JSON.stringify(f.key)}, ${JSON.stringify(f.file_name)})`)
+        code.push(`\t_, _ = io.Copy(part, strings.NewReader("<binary placeholder>"))`)
+      } else if (f.key) {
+        code.push(`\t_ = writer.WriteField(${JSON.stringify(f.key)}, ${JSON.stringify(f.value)})`)
+      }
+    })
+    code.push('\t_ = writer.Close()')
+    code.push('')
+    code.push(`\treq, err := http.NewRequest(${JSON.stringify(req.method)}, ${JSON.stringify(req.url)}, body)`)
+    code.push('\treq.Header.Set("Content-Type", writer.FormDataContentType())')
+  } else {
+    const bodyReader = req.body.trim()
+      ? `strings.NewReader(${JSON.stringify(req.body)})`
+      : 'nil'
+    code.push(`\treq, err := http.NewRequest(${JSON.stringify(req.method)}, ${JSON.stringify(req.url)}, ${bodyReader})`)
+  }
+
+  req.headers.forEach(([k, v]) => code.push(`\treq.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(v)})`))
+  code.push('')
+  code.push('\tclient := &http.Client{Timeout: 30 * time.Second}')
+  code.push('\tresp, err := client.Do(req)')
+  code.push('\tif err != nil {')
+  code.push('\t\tpanic(err)')
+  code.push('\t}')
+  code.push('\tdefer resp.Body.Close()')
+  code.push('\t_ = resp')
+  code.push('}')
+  return code.join('\n')
+}
+
+function generateSnippets(req: SnippetRequest): Record<SnippetLang, string> {
+  return {
+    curl: generateCurl(req),
+    fetch: generateFetch(req),
+    axios: generateAxios(req),
+    python: generatePython(req),
+    go: generateGo(req),
+  }
+}
+
+async function openCodeSnippetsModal() {
+  const source = await snippetRequestFromCurrentRequest()
+  if (!source) return
+  const snippets = generateSnippets(source)
+  const languages: Array<[SnippetLang, string]> = [
+    ['curl', 'cURL'],
+    ['fetch', 'JavaScript fetch'],
+    ['axios', 'axios'],
+    ['python', 'Python requests'],
+    ['go', 'Go net/http'],
+  ]
+  let currentLang: SnippetLang = 'curl'
+
+  openModal({
+    title: '代码片段',
+    wide: true,
+    build(body) {
+      const tabs = document.createElement('div')
+      tabs.className = 'snippet-tabs'
+      const code = document.createElement('pre')
+      code.className = 'snippet-code'
+
+      const render = () => {
+        code.textContent = snippets[currentLang]
+      }
+
+      languages.forEach(([key, label]) => {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = `snippet-tab${key === currentLang ? ' active' : ''}`
+        btn.textContent = label
+        btn.addEventListener('click', () => {
+          currentLang = key
+          tabs.querySelectorAll('.snippet-tab').forEach((el) => el.classList.remove('active'))
+          btn.classList.add('active')
+          render()
+        })
+        tabs.append(btn)
+      })
+
+      body.append(tabs, code)
+      render()
+    },
+    footer(close) {
+      const copy = makeBtn('复制当前片段', 'btn-primary', async () => {
+        const ok = await copyToClipboard(snippets[currentLang])
+        showToast(ok ? '已复制代码片段' : '复制失败，请手动选择复制', ok ? 'success' : 'error')
+      })
+      const closeBtn = makeBtn('关闭', 'btn-default', close)
+      return [copy, closeBtn]
+    },
+  })
+}
+
 async function onCopyOutput() {
   if (lastResponseIsBinary && lastBinary) {
     const ok = await copyToClipboard(lastBinary.base64)
@@ -4895,6 +5219,7 @@ function openHelpModal() {
           html: `<ul>
             <li>在顶部选择 <b>HTTP</b> / <b>WebSocket</b> / <b>SSE</b> 协议模式；HTTP 模式选择方法（GET / POST / PUT / DELETE 等）后点击 <b>发送</b>，发送过程中再点一次按钮会<b>取消请求</b>。</li>
             <li>请求体支持 <code>raw</code>、<code>json</code>、<code>text</code>、<code>form-data</code>；form-data 选择本地文件后会以真正的 multipart 上传。</li>
+            <li>点击「代码片段」可按本次实际发送的请求生成 cURL、JavaScript fetch/axios、Python requests、Go net/http 代码；环境变量与动态变量会替换为真实值，并支持一键复制。</li>
             <li><b>参数</b> 标签页与地址栏中的查询串双向联动，勾选/取消勾选可临时停用某一行；请求头同样支持逐行启停。</li>
             <li>请求区与响应区之间的横条可以<b>上下拖动</b>调整两块区域的高度，双击横条重置。</li>
           </ul>`,
@@ -8367,6 +8692,7 @@ async function init() {
   $('save').addEventListener('click', () => void onSave())
   $('fav-toggle').addEventListener('click', () => void onToggleFavorite())
   $('format-json').addEventListener('click', onFormatJson)
+  $('code-snippet-btn').addEventListener('click', () => void openCodeSnippetsModal())
   $('copy-input').addEventListener('click', () => void onCopyInput())
   $('copy-output').addEventListener('click', () => void onCopyOutput())
   $('save-example').addEventListener('click', () => void onSaveExample())

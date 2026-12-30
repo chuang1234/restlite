@@ -4145,6 +4145,57 @@ button:active {
   white-space: pre;
 }
 
+/* ---------- 代码片段弹窗 ---------- */
+
+.snippet-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.snippet-tab {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-strong);
+  color: var(--text-sub);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color var(--t-fast), background var(--t-fast), color var(--t-fast), box-shadow var(--t-fast);
+}
+
+.snippet-tab:hover,
+.snippet-tab:focus {
+  border-color: var(--primary);
+  color: var(--primary);
+  outline: none;
+}
+
+.snippet-tab.active {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(59, 110, 246, 0.22);
+}
+
+.snippet-code {
+  margin: 0;
+  min-height: 320px;
+  max-height: 55vh;
+  overflow: auto;
+  padding: 14px;
+  border-radius: 12px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre;
+}
+
 /* ---------- 协议模式 / Cookie / 长连接 ---------- */
 
 .mode-select {

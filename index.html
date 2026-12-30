@@ -32,6 +32,9 @@
           <button id="side-tab-history" class="side-tab" role="tab" aria-selected="false" data-side-tab="history" type="button">
             <span>历史</span><span id="history-count" class="side-tab-count">0</span>
           </button>
+          <button id="side-tab-envs" class="side-tab" role="tab" aria-selected="false" data-side-tab="envs" type="button">
+            <span>变量</span><span id="env-count" class="side-tab-count">0</span>
+          </button>
         </div>
         <div class="side-panes">
           <section id="pane-saved" class="side-pane active" role="tabpanel">
@@ -65,8 +68,39 @@
               <span>最近请求</span>
               <button id="clear-history" class="btn-link pane-link danger-link" type="button">清空</button>
             </div>
+            <div class="history-filter">
+              <input id="history-q" class="modal-input history-filter-input" type="text" placeholder="搜索 URL / 方法…" autocomplete="off">
+              <select id="history-method" class="modal-select history-filter-select" title="按请求方法筛选">
+                <option value="all">全部方法</option>
+                <option value="GET">GET</option>
+                <option value="POST">POST</option>
+                <option value="PUT">PUT</option>
+                <option value="DELETE">DELETE</option>
+                <option value="PATCH">PATCH</option>
+                <option value="HEAD">HEAD</option>
+                <option value="OPTIONS">OPTIONS</option>
+              </select>
+              <select id="history-status" class="modal-select history-filter-select" title="按响应状态筛选">
+                <option value="all">全部状态</option>
+                <option value="ok">成功 2xx</option>
+                <option value="err">失败 4xx/5xx</option>
+                <option value="fail">无响应 / 失败</option>
+              </select>
+            </div>
             <div class="pane-scroll">
               <ul id="history-list" class="side-list"></ul>
+            </div>
+          </section>
+          <section id="pane-envs" class="side-pane" role="tabpanel">
+            <div class="pane-toolbar">
+              <span id="env-pane-title">当前环境</span>
+              <span class="pane-actions">
+                <button id="env-add-var" class="btn-link pane-link" type="button">＋ 变量</button>
+                <button id="env-manage" class="btn-link pane-link" type="button">管理</button>
+              </span>
+            </div>
+            <div class="pane-scroll">
+              <div id="env-var-list" class="env-var-list"></div>
             </div>
           </section>
         </div>

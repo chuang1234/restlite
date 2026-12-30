@@ -42,6 +42,8 @@ pub fn run() {
             commands::list_folders,
             commands::create_folder,
             commands::delete_folder,
+            commands::rename_folder,
+            commands::set_saved_folder,
             commands::list_saved,
             commands::save_saved,
             commands::delete_saved,

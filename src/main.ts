@@ -94,7 +94,7 @@ interface AppSettings {
   maskSensitive: boolean
 }
 
-const APP_VERSION = '1.1.0'
+const APP_VERSION = '1.2.0'
 let updateInFlight = false
 
 type AvailableUpdate = NonNullable<Awaited<ReturnType<typeof checkForUpdate>>>
@@ -254,13 +254,14 @@ interface FileAttachment {
 const archive = { items: [] as SavedRequest[] }
 const favorites = { items: [] as SavedRequest[] }
 const history = { items: [] as HistoryEntry[] }
+const histFilter = { q: '', method: 'all', status: 'all' }
 const examples = { items: [] as ResponseExample[] }
 const folders = { items: [] as Folder[] }
 
 const SIDE_TAB_KEY = 'restlite.sidebar.tab.v1'
 const FOLDER_COLLAPSE_KEY = 'restlite.sidebar.folderCollapsed.v1'
 const SAVED_SORT_KEY = 'restlite.sidebar.savedSort.v1'
-type SideTab = 'saved' | 'favorites' | 'history'
+type SideTab = 'saved' | 'favorites' | 'history' | 'envs'
 type SavedSort = 'updated' | 'name'
 let activeSideTab: SideTab = 'saved'
 const folderCollapsed = new Set<string>()
@@ -270,7 +271,7 @@ let activeTag: string | null = null
 function loadSideUiState() {
   try {
     const tab = localStorage.getItem(SIDE_TAB_KEY)
-    if (tab === 'saved' || tab === 'favorites' || tab === 'history') activeSideTab = tab
+    if (tab === 'saved' || tab === 'favorites' || tab === 'history' || tab === 'envs') activeSideTab = tab
   } catch {
     // ignore invalid local cache
   }
@@ -548,12 +549,72 @@ function restoreTabsFromStorage(): RequestTab[] {
 
 const ENVS_KEY = 'restlite.envs'
 const ACTIVE_ENV_KEY = 'restlite.activeEnv'
+const GLOBALS_KEY = 'restlite.globals'
 
 function normalizeVars(raw: unknown): EnvVar[] {
   if (!Array.isArray(raw)) return []
   return raw
     .filter((v: any) => v && typeof v.key === 'string')
     .map((v: any) => ({ key: String(v.key), value: String(v.value ?? '') }))
+}
+
+/** 解析粘贴 / 文件读取的变量文本：兼容 JSON 对象（{"a":"b"}）与 .env 风格（KEY=value，# 注释）。 */
+function parseVarText(text: string): EnvVar[] {
+  const trimmed = text.trim()
+  if (!trimmed) return []
+  // 优先按 JSON 对象解析
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      const obj = !Array.isArray(parsed) && parsed && typeof parsed === 'object' ? parsed : null
+      if (obj) {
+        return Object.entries(obj as Record<string, unknown>)
+          .filter(([k]) => k.trim())
+          .map(([k, v]) => ({ key: k.trim(), value: typeof v === 'string' ? v : JSON.stringify(v) }))
+      }
+    } catch {
+      // 落到 .env 解析
+    }
+  }
+  const out: EnvVar[] = []
+  for (const line of trimmed.split(/\r?\n/)) {
+    const ln = line.trim()
+    if (!ln || ln.startsWith('#')) continue
+    const eq = ln.indexOf('=')
+    if (eq <= 0) continue
+    const key = ln.slice(0, eq).trim()
+    let value = ln.slice(eq + 1).trim()
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1)
+    }
+    if (key) out.push({ key, value })
+  }
+  return out
+}
+
+/** 序列化为 .env 文本（KEY=value）。 */
+function toVarEnvText(vars: EnvVar[]): string {
+  return vars
+    .filter((v) => v.key.trim())
+    .map((v) => {
+      const k = v.key.trim()
+      const needsQuote = /[\s=#"']/.test(v.value)
+      return needsQuote ? `${k}="${v.value.replace(/"/g, '\\"')}"` : `${k}=${v.value}`
+    })
+    .join('\n')
+}
+
+/** 序列化为 JSON 对象文本。 */
+function toVarJson(vars: EnvVar[]): string {
+  const obj: Record<string, string> = {}
+  vars.forEach((v) => {
+    const k = v.key.trim()
+    if (k) obj[k] = v.value
+  })
+  return JSON.stringify(obj, null, 2)
 }
 
 function readLegacyVars(): EnvVar[] {
@@ -570,6 +631,19 @@ function makeEnvId(): string {
 
 function saveEnvs(envs: Environment[]) {
   localStorage.setItem(ENVS_KEY, JSON.stringify(envs))
+}
+
+/** 全局变量：跨所有环境共享；同名环境变量会覆盖全局值。 */
+function loadGlobals(): EnvVar[] {
+  try {
+    return normalizeVars(JSON.parse(localStorage.getItem(GLOBALS_KEY) || '[]'))
+  } catch {
+    return []
+  }
+}
+
+function saveGlobals(vars: EnvVar[]) {
+  localStorage.setItem(GLOBALS_KEY, JSON.stringify(normalizeVars(vars)))
 }
 
 function loadEnvs(): Environment[] {
@@ -610,6 +684,24 @@ function loadVars(): EnvVar[] {
   return getActiveEnv().vars
 }
 
+/**
+ * 合并后的有效变量表，优先级从低到高：全局变量 → 当前环境变量 → 批量参数 extraVars。
+ * 同名环境变量覆盖全局值；extraVars 最终覆盖一切。
+ */
+function resolveVarMap(extraVars?: Map<string, string>): Map<string, string> {
+  const map = new Map<string, string>()
+  loadGlobals().forEach((v) => {
+    const k = v.key.trim()
+    if (k) map.set(k, v.value)
+  })
+  getActiveEnv().vars.forEach((v) => {
+    const k = v.key.trim()
+    if (k) map.set(k, v.value)
+  })
+  if (extraVars) extraVars.forEach((value, key) => map.set(key.trim(), value))
+  return map
+}
+
 /** 兼容旧接口：覆盖当前环境的变量表 */
 function saveVars(vars: EnvVar[]) {
   const envs = loadEnvs()
@@ -631,6 +723,7 @@ function setActiveEnvVar(key: string, value: string) {
   else env.vars.push({ key: name, value })
   saveEnvs(envs)
   renderEnvSelect()
+  renderEnvVarsPanel()
 }
 
 function renderEnvSelect() {
@@ -646,6 +739,151 @@ function renderEnvSelect() {
     sel.appendChild(opt)
   })
   sel.value = activeId
+}
+
+/** 侧栏「变量」面板：当前环境变量的可视化查看、复制、删除。 */
+const visibleEnvVars = new Set<string>()
+
+function renderEnvVarsPanel() {
+  const list = document.getElementById('env-var-list') as HTMLElement | null
+  const title = document.getElementById('env-pane-title') as HTMLElement | null
+  const countEl = document.getElementById('env-count') as HTMLElement | null
+  if (!list) return
+  const env = getActiveEnv()
+  const envVars = env.vars.filter((v) => v.key.trim())
+  const globals = loadGlobals().filter((v) => v.key.trim())
+  const globalKeys = new Set(globals.map((v) => v.key.trim()))
+  const envKeys = new Set(envVars.map((v) => v.key.trim()))
+  if (title) title.textContent = env.name
+  if (countEl) countEl.textContent = String(envVars.length + globals.length)
+  list.innerHTML = ''
+
+  if (!envVars.length && !globals.length) {
+    const empty = document.createElement('div')
+    empty.className = 'env-var-empty'
+    empty.textContent = '暂无变量。在请求里用 {{变量名}} 引用，或点「＋ 变量」添加。'
+    list.appendChild(empty)
+    return
+  }
+
+  const maskOn = maskSensitiveEnabled()
+
+  const appendVarRow = (v: EnvVar, scope: 'env' | 'global', badge: string | null) => {
+    const key = v.key.trim()
+    const sensitive = isSensitiveKey(key)
+    const visKey = `${scope}:${key}`
+    const revealed = visibleEnvVars.has(visKey)
+    const row = document.createElement('div')
+    row.className = 'env-var-row'
+
+    const top = document.createElement('div')
+    top.className = 'env-var-top'
+    const kEl = document.createElement('span')
+    kEl.className = 'env-var-key'
+    kEl.textContent = key
+    if (sensitive) {
+      const mark = document.createElement('span')
+      mark.className = 'env-var-sensitive'
+      mark.title = '敏感凭证字段'
+      mark.textContent = '🔒'
+      kEl.appendChild(mark)
+    }
+    if (badge) {
+      const tag = document.createElement('span')
+      tag.className = 'env-var-badge'
+      tag.title = badge
+      tag.textContent = badge
+      kEl.appendChild(tag)
+    }
+
+    const actions = document.createElement('span')
+    actions.className = 'env-var-actions'
+
+    if (sensitive) {
+      const eye = document.createElement('button')
+      eye.type = 'button'
+      eye.className = 'env-var-icon'
+      eye.title = revealed ? '隐藏值' : '显示值'
+      eye.textContent = revealed ? '🙈' : '👁'
+      eye.addEventListener('click', () => {
+        if (revealed) visibleEnvVars.delete(visKey)
+        else visibleEnvVars.add(visKey)
+        renderEnvVarsPanel()
+      })
+      actions.appendChild(eye)
+    }
+
+    const copy = document.createElement('button')
+    copy.type = 'button'
+    copy.className = 'env-var-icon'
+    copy.title = '复制变量值'
+    copy.textContent = '⧉'
+    copy.addEventListener('click', () => {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(v.value)
+          .then(() => showToast('已复制变量值', 'success'))
+          .catch(() => showToast('复制失败', 'error'))
+      } else {
+        showToast('当前环境不支持剪贴板', 'error')
+      }
+    })
+    actions.appendChild(copy)
+
+    const del = document.createElement('button')
+    del.type = 'button'
+    del.className = 'env-var-icon danger'
+    del.title = scope === 'global' ? '删除该全局变量' : '删除该变量'
+    del.textContent = '×'
+    del.addEventListener('click', async () => {
+      if (!(await confirmModal('删除变量', `确定删除变量「${key}」吗？`))) return
+      if (scope === 'global') {
+        saveGlobals(loadGlobals().filter((x) => x.key.trim() !== key))
+      } else {
+        const envs = loadEnvs()
+        const active = envs.find((e) => e.id === getActiveEnvId(envs)) ?? envs[0]
+        active.vars = active.vars.filter((x) => x.key.trim() !== key)
+        saveEnvs(envs)
+      }
+      visibleEnvVars.delete(visKey)
+      renderEnvSelect()
+      renderEnvVarsPanel()
+      showToast('已删除变量', 'success')
+    })
+    actions.appendChild(del)
+
+    top.append(kEl, actions)
+
+    const val = document.createElement('div')
+    val.className = 'env-var-value'
+    const masked = maskOn && sensitive && !revealed
+    val.textContent = masked ? maskValue(v.value) : v.value
+    val.title = v.value
+
+    row.append(top, val)
+    list.appendChild(row)
+  }
+
+  const appendGroupTitle = (text: string) => {
+    const g = document.createElement('div')
+    g.className = 'env-var-group-title'
+    g.textContent = text
+    list.appendChild(g)
+  }
+
+  if (envVars.length) {
+    appendGroupTitle('当前环境')
+    envVars.forEach((v) => {
+      const badge = globalKeys.has(v.key.trim()) ? '覆盖全局' : null
+      appendVarRow(v, 'env', badge)
+    })
+  }
+  if (globals.length) {
+    appendGroupTitle('全局（所有环境共享）')
+    globals.forEach((v) => {
+      const badge = envKeys.has(v.key.trim()) ? '被环境覆盖' : null
+      appendVarRow(v, 'global', badge)
+    })
+  }
 }
 
 /** 动态变量：{{$timestamp}}、{{$timestampMs}}、{{$isoDate}}、{{$isoDateTime}}、{{$uuid}}、{{$randomInt}}、{{$randomString}}、{{$randomInt(1,100)}} */
@@ -688,18 +926,22 @@ function evalDynamicVar(name: string): string | null {
   }
 }
 
-/** 将字符串中的 {{变量名}} / 动态变量按变量表替换；未定义的变量保持原样。extraVars 用于批量参数覆盖当前环境变量 */
+/** 将字符串中的 {{变量名}} / 动态变量按变量表替换；未定义的变量保持原样。extraVars 用于批量参数覆盖当前环境变量。变量值里可再引用其他变量，最多展开 5 层以避免循环引用。 */
 function resolveVars(input: string, extraVars?: Map<string, string>): string {
-  const vars = loadVars().filter((v) => v.key.trim())
+  const map = resolveVarMap(extraVars)
   let out = input
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 5; pass++) {
+    let changed = false
     out = out.replace(/\{\{\s*([^{}\s]+)\s*\}\}/g, (m, name: string) => {
       const dynamic = evalDynamicVar(name)
       if (dynamic !== null) return dynamic
-      if (extraVars && extraVars.has(name)) return extraVars.get(name) ?? ''
-      const hit = vars.find((v) => v.key.trim() === name)
-      return hit ? hit.value : m
+      if (map.has(name)) {
+        changed = true
+        return map.get(name) ?? ''
+      }
+      return m
     })
+    if (!changed) break
   }
   return out
 }
@@ -711,13 +953,7 @@ async function runPreScript(
   extraVars?: Map<string, string>,
 ): Promise<{ source: PayloadSource; logs: string[] }> {
   if (!script || !script.trim()) return { source: src, logs: [] }
-  const envs = loadEnvs()
-  const active = envs.find((e) => e.id === getActiveEnvId(envs)) ?? envs[0]
-  const envMap = new Map<string, string>()
-  ;(active?.vars ?? []).forEach((v) => {
-    if (v.key.trim()) envMap.set(v.key.trim(), v.value)
-  })
-  if (extraVars) extraVars.forEach((value, key) => envMap.set(key, value))
+  const envMap = resolveVarMap(extraVars)
   const pendingEnv: Array<[string, string]> = []
   const logs: string[] = []
   const fmt = (args: unknown[]) =>
@@ -1828,6 +2064,16 @@ function renderArchive() {
     head.appendChild(toggle)
     if (group.folder) {
       const folder = group.folder
+      const rename = document.createElement('button')
+      rename.type = 'button'
+      rename.className = 'group-rename'
+      rename.textContent = '✎'
+      rename.title = '重命名文件夹'
+      rename.setAttribute('aria-label', '重命名文件夹')
+      rename.addEventListener('click', (e) => {
+        e.stopPropagation()
+        void onRenameFolder(folder)
+      })
       const del = document.createElement('button')
       del.type = 'button'
       del.className = 'group-del'
@@ -1838,7 +2084,7 @@ function renderArchive() {
         e.stopPropagation()
         void onDeleteFolder(folder)
       })
-      head.appendChild(del)
+      head.append(rename, del)
     }
     groupEl.appendChild(head)
 
@@ -1861,6 +2107,21 @@ function renderArchive() {
 function renderFolders() {
   // 文件夹已经整合进「已保存」的分组树里，统一重新渲染即可
   renderArchive()
+}
+
+async function onRenameFolder(folder: Folder) {
+  const name = await promptModal('重命名文件夹', '文件夹名称', folder.name, '例如：订单服务')
+  if (!name) return
+  const trimmed = name.trim()
+  if (trimmed === folder.name) return
+  try {
+    await api.renameFolder(folder.id, trimmed)
+    await refreshFolders()
+    await refreshArchive()
+    showToast('已重命名文件夹', 'success')
+  } catch (e) {
+    showToast(`重命名失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+  }
 }
 
 async function onDeleteFolder(folder: Folder) {
@@ -1893,11 +2154,29 @@ async function onCreateFolder() {
   }
 }
 
+function matchHistory(h: HistoryEntry): boolean {
+  const q = histFilter.q.trim().toLowerCase()
+  if (q && !h.url.toLowerCase().includes(q) && !h.method.toLowerCase().includes(q)) return false
+  if (histFilter.method !== 'all' && h.method.toUpperCase() !== histFilter.method) return false
+  if (histFilter.status !== 'all') {
+    const sc = h.status_code
+    if (histFilter.status === 'ok') {
+      if (sc == null || sc < 200 || sc >= 300) return false
+    } else if (histFilter.status === 'err') {
+      if (sc == null || sc < 400) return false
+    } else if (histFilter.status === 'fail') {
+      if (sc != null) return false
+    }
+  }
+  return true
+}
+
 function renderHistory() {
   const list = $('history-list')
   list.innerHTML = ''
+  const filtered = history.items.filter(matchHistory)
   const count = document.getElementById('history-count')
-  if (count) count.textContent = String(history.items.length)
+  if (count) count.textContent = String(filtered.length)
   if (!history.items.length) {
     const empty = document.createElement('li')
     empty.className = 'empty-hint'
@@ -1905,7 +2184,14 @@ function renderHistory() {
     list.appendChild(empty)
     return
   }
-  history.items.forEach((item) => {
+  if (!filtered.length) {
+    const empty = document.createElement('li')
+    empty.className = 'empty-hint'
+    empty.textContent = '没有匹配当前筛选的历史记录'
+    list.appendChild(empty)
+    return
+  }
+  filtered.forEach((item) => {
     const li = document.createElement('li')
     li.className = 'history-item'
     li.title = item.url
@@ -1931,6 +2217,32 @@ function renderHistory() {
     body.append(url, sub)
     li.append(badge, body)
     li.addEventListener('click', () => void loadFromHistory(item))
+
+    const actions = document.createElement('span')
+    actions.className = 'side-item-actions'
+    const dupBtn = document.createElement('button')
+    dupBtn.type = 'button'
+    dupBtn.className = 'item-action-btn'
+    dupBtn.textContent = '副本'
+    dupBtn.title = '在新标签页打开该请求副本'
+    dupBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void loadFromHistory(item, true)
+    })
+    const saveBtn = document.createElement('button')
+    saveBtn.type = 'button'
+    saveBtn.className = 'item-action-btn'
+    saveBtn.textContent = '存为'
+    saveBtn.title = '把该请求保存到已保存'
+    saveBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void (async () => {
+        await loadFromHistory(item, false)
+        await onSave()
+      })()
+    })
+    actions.append(dupBtn, saveBtn)
+    li.appendChild(actions)
     list.appendChild(li)
   })
 }
@@ -1990,6 +2302,16 @@ function savedItemEl(item: SavedRequest, source: 'favorite' | 'archive'): HTMLLI
     void promptEditTags(item)
   })
   actions.appendChild(tagBtn)
+  const moveBtn = document.createElement('button')
+  moveBtn.type = 'button'
+  moveBtn.className = 'item-action-btn'
+  moveBtn.textContent = '移动'
+  moveBtn.title = '移动到分组'
+  moveBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    void promptMoveToFolder(item)
+  })
+  actions.appendChild(moveBtn)
   if (source === 'favorite') {
     // 收藏夹里的「移出」只是取消收藏，记录仍保留在已保存，不删数据。
     const unfav = document.createElement('button')
@@ -2069,6 +2391,60 @@ async function promptEditTags(item: SavedRequest) {
         }
       }),
     ],
+  })
+}
+
+// ---------- 载入草稿 ----------
+
+async function promptMoveToFolder(item: SavedRequest) {
+  const currentId = item.folder_id ?? null
+  const options: Array<{ id: number | null; name: string; hint: string }> = [
+    { id: null, name: '未分组', hint: '不放入任何分组' },
+    ...folders.items.map((f) => ({ id: f.id as number | null, name: f.name, hint: '已有分组' })),
+  ]
+  openModal({
+    title: '移动到分组',
+    build(body, close) {
+      const picker = document.createElement('div')
+      picker.className = 'save-group-picker'
+      options.forEach((opt) => {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = `save-group-option${currentId === opt.id ? ' active' : ''}`
+        btn.setAttribute('aria-pressed', String(currentId === opt.id))
+        const mark = document.createElement('span')
+        mark.className = 'save-group-mark'
+        const texts = document.createElement('span')
+        texts.className = 'save-group-texts'
+        const label = document.createElement('span')
+        label.className = 'save-group-name'
+        label.textContent = opt.name
+        const hint = document.createElement('span')
+        hint.className = 'save-group-hint'
+        hint.textContent = opt.hint
+        texts.append(label, hint)
+        btn.append(mark, texts)
+        btn.addEventListener('click', async () => {
+          if (currentId === opt.id) {
+            close()
+            return
+          }
+          try {
+            await api.setSavedFolder(item.id, opt.id)
+            item.folder_id = opt.id
+            if (activeTab().savedId === item.id) activeTab().folderId = opt.id
+            await refreshArchiveAndFavorites()
+            showToast('已移动到分组', 'success')
+            close()
+          } catch (e) {
+            showToast(`移动失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+          }
+        })
+        picker.appendChild(btn)
+      })
+      body.append(picker)
+    },
+    footer: (close) => [makeBtn('取消', 'btn-default', () => close())],
   })
 }
 
@@ -2634,9 +3010,9 @@ async function closeTab(id: string) {
 }
 
 /** 打开已保存/历史时：当前标签为空白就复用，否则新开标签，避免覆盖已有草稿。 */
-function tabForLoad(): RequestTab {
+function tabForLoad(forceNew = false): RequestTab {
   const cur = activeTab()
-  if (isTabBlank(cur)) return cur
+  if (!forceNew && isTabBlank(cur)) return cur
   updateActiveTabDraft()
   const tab = createBlankTab()
   tabs.push(tab)
@@ -2707,7 +3083,7 @@ function loadFromSaved(item: SavedRequest) {
   loadTabIntoEditor(tab)
 }
 
-async function loadFromHistory(entry: HistoryEntry) {
+async function loadFromHistory(entry: HistoryEntry, forceNew = false) {
   let snapshot: {
     method?: string
     url?: string
@@ -2722,7 +3098,7 @@ async function loadFromHistory(entry: HistoryEntry) {
   } catch {
     snapshot = {}
   }
-  const tab = tabForLoad()
+  const tab = tabForLoad(forceNew)
   tab.savedId = null
   tab.name = ''
   tab.folderId = null
@@ -3874,13 +4250,13 @@ const ASSERT_TYPE_META: Record<AssertType, { label: string; targetPlaceholder: s
 function assertOps(type: AssertType): Array<[string, string]> {
   switch (type) {
     case 'status':
-      return [['eq', '等于'], ['ne', '不等于'], ['lt', '小于'], ['gt', '大于'], ['le', '小于等于'], ['ge', '大于等于']]
+      return [['eq', '等于'], ['ne', '不等于'], ['lt', '小于'], ['gt', '大于'], ['le', '小于等于'], ['ge', '大于等于'], ['success', '2xx 成功']]
     case 'json':
-      return [['eq', '等于'], ['ne', '不等于'], ['contains', '包含'], ['exists', '存在'], ['gt', '大于'], ['lt', '小于']]
+      return [['eq', '等于'], ['ne', '不等于'], ['contains', '包含'], ['exists', '存在'], ['type', '类型为'], ['length', '数组长度'], ['gt', '大于'], ['lt', '小于']]
     case 'header':
-      return [['eq', '等于'], ['contains', '包含'], ['exists', '存在']]
+      return [['eq', '等于'], ['ne', '不等于'], ['contains', '包含'], ['exists', '存在']]
     case 'contains':
-      return [['contains', '包含']]
+      return [['contains', '包含'], ['empty', '为空']]
     case 'regex':
       return [['matches', '匹配']]
     case 'time':
@@ -3893,11 +4269,13 @@ function assertNeedsTarget(type: AssertType): boolean {
 }
 
 function assertNeedsOp(type: AssertType): boolean {
-  return type !== 'contains' && type !== 'regex'
+  return type !== 'regex'
 }
 
 function assertExpectedPlaceholder(type: AssertType, op: string): string {
-  if (op === 'exists') return '无需填写'
+  if (op === 'exists' || op === 'success' || op === 'empty') return '无需填写'
+  if (op === 'type') return '类型：string / number / boolean / array / object / null'
+  if (op === 'length') return '期望数组长度（数字）'
   switch (type) {
     case 'status': return '如 200'
     case 'json': return '期望值（如 abc 或 123）'
@@ -3953,9 +4331,10 @@ function updateAssertRowUi(row: HTMLElement) {
   targetInput.title = meta.targetLabel
   opSel.classList.toggle('hidden', !assertNeedsOp(type))
   const op = opSel.value
+  const noExpected = op === 'exists' || op === 'success' || op === 'empty'
   expInput.placeholder = assertExpectedPlaceholder(type, op)
-  expInput.disabled = op === 'exists'
-  if (op === 'exists') expInput.value = ''
+  expInput.disabled = noExpected
+  if (noExpected) expInput.value = ''
 }
 
 function addAssertRow(rule?: AssertRule) {
@@ -4025,12 +4404,9 @@ function collectAssertRules(): AssertRule[] {
     const target = row.querySelector<HTMLInputElement>('input.assert-target')?.value.trim() || ''
     const op = row.querySelector<HTMLSelectElement>('select.assert-op')?.value || assertOps(type)[0][0]
     const expected = row.querySelector<HTMLInputElement>('input.assert-expected')?.value ?? ''
-    if (op === 'exists') {
-      if (!target) return
-    } else if (!expected.trim()) {
-      return
-    }
+    const noExpected = op === 'exists' || op === 'success' || op === 'empty'
     if (assertNeedsTarget(type) && !target) return
+    if (!noExpected && !expected.trim()) return
     rules.push({ type, target, op, expected: expected.trim() })
   })
   return rules
@@ -4076,6 +4452,13 @@ function stringifyActual(v: unknown): string {
   return String(v)
 }
 
+/** 推断 JSON 值的类型名，用于「类型为」断言。 */
+function jsonValueType(v: unknown): string {
+  if (v === null) return 'null'
+  if (Array.isArray(v)) return 'array'
+  return typeof v
+}
+
 function valuesEqual(actual: unknown, expected: string): boolean {
   if (actual === null || actual === undefined) return expected === stringifyActual(actual)
   if (typeof actual === 'number') {
@@ -4110,6 +4493,8 @@ function assertRuleText(rule: AssertRule): string {
   if (rule.type === 'json') target = ` ${rule.target}`
   else if (rule.type === 'header') target = ` ${rule.target}`
   if (rule.op === 'exists') return `${meta.label}${target} 存在`
+  if (rule.op === 'success') return '状态码为 2xx 成功'
+  if (rule.op === 'empty') return '响应体为空'
   let expected = `「${rule.expected}」`
   if (rule.type === 'time') expected = `${rule.expected} ms`
   return `${meta.label}${target} ${opLabel} ${expected}`
@@ -4125,6 +4510,11 @@ function evaluateAssertions(rules: AssertRule[], res: HttpResponse): AssertResul
     switch (rule.type) {
       case 'status': {
         actual = String(res.status)
+        if (rule.op === 'success') {
+          passed = res.status >= 200 && res.status < 300
+          if (!passed) message = `状态码不在 2xx 范围，实际 ${res.status}`
+          break
+        }
         const exp = Number(rule.expected)
         if (rule.expected.trim() === '' || Number.isNaN(exp)) {
           message = '期望状态码不是数字'
@@ -4163,6 +4553,24 @@ function evaluateAssertions(rules: AssertRule[], res: HttpResponse): AssertResul
         if (rule.op === 'exists') {
           passed = hit.value !== undefined && hit.value !== null
           if (!passed) message = '字段值为 null'
+        } else if (rule.op === 'type') {
+          const t = jsonValueType(hit.value)
+          passed = t === rule.expected.trim().toLowerCase()
+          if (!passed) message = `期望类型为 ${rule.expected}，实际 ${t}`
+        } else if (rule.op === 'length') {
+          if (!Array.isArray(hit.value)) {
+            passed = false
+            message = '目标字段不是数组，无法取长度'
+          } else {
+            const exp = Number(rule.expected)
+            if (Number.isNaN(exp)) {
+              passed = false
+              message = '期望长度不是数字'
+            } else {
+              passed = hit.value.length === exp
+              if (!passed) message = `期望数组长度 ${rule.expected}，实际 ${hit.value.length}`
+            }
+          }
         } else if (rule.op === 'contains') {
           passed = actual.includes(rule.expected)
           if (!passed) message = `实际值不包含「${rule.expected}」`
@@ -4188,6 +4596,7 @@ function evaluateAssertions(rules: AssertRule[], res: HttpResponse): AssertResul
         if (!hit) {
           actual = '(不存在)'
           if (rule.op === 'exists') passed = false
+          else if (rule.op === 'ne') passed = true
           message = `响应头没有 ${rule.target}`
           break
         }
@@ -4196,6 +4605,9 @@ function evaluateAssertions(rules: AssertRule[], res: HttpResponse): AssertResul
         else if (rule.op === 'eq') {
           passed = hit[1] === rule.expected
           if (!passed) message = `响应头值不等于「${rule.expected}」`
+        } else if (rule.op === 'ne') {
+          passed = hit[1] !== rule.expected
+          if (!passed) message = `响应头值等于「${rule.expected}」`
         } else if (rule.op === 'contains') {
           passed = hit[1].includes(rule.expected)
           if (!passed) message = `响应头值不包含「${rule.expected}」`
@@ -4206,6 +4618,12 @@ function evaluateAssertions(rules: AssertRule[], res: HttpResponse): AssertResul
         if (res.is_binary) {
           actual = '(二进制)'
           message = '响应是二进制内容'
+          break
+        }
+        if (rule.op === 'empty') {
+          passed = res.body.trim() === ''
+          actual = res.body.trim() === '' ? '为空' : '非空'
+          if (!passed) message = '响应体不为空'
           break
         }
         passed = res.body.includes(rule.expected)
@@ -4342,13 +4760,21 @@ function runExtractRule(
       if (res.is_binary) return { ok: false, error: '响应是二进制内容' }
       if (!expr) return { ok: false, error: '未填写正则表达式' }
       try {
+        let pattern = expr
+        let group = 1
+        const gm = expr.match(/^([\s\S]*?)#(\d+)$/)
+        if (gm) {
+          pattern = gm[1].trim()
+          group = Number(gm[2])
+        }
         let re: RegExp
-        const m = expr.match(/^\/([\s\S]*)\/([a-z]*)$/i)
+        const m = pattern.match(/^\/([\s\S]*)\/([a-z]*)$/i)
         if (m) re = new RegExp(m[1], m[2])
-        else re = new RegExp(expr)
+        else re = new RegExp(pattern)
         const hit = re.exec(res.body)
         if (!hit) return { ok: false, error: '正则未匹配' }
-        return { ok: true, value: hit[1] !== undefined ? hit[1] : hit[0] }
+        if (group < 0 || group >= hit.length) return { ok: false, error: `捕获组 ${group} 不存在` }
+        return { ok: true, value: hit[group] !== undefined ? hit[group] : hit[0] }
       } catch (e) {
         return { ok: false, error: `正则表达式无效：${String(e)}` }
       }
@@ -5640,8 +6066,9 @@ function openHelpModal() {
           icon: '🌱',
           title: '环境变量与动态变量',
           html: `<ul>
-            <li>在左侧「环境」下拉切换当前环境，点「管理」增删环境与变量。</li>
-            <li>在地址、参数、请求头、请求体和表单字段里写 <code>{{变量名}}</code>，发送时会自动替换为当前环境中的值；未定义的变量保持原样。</li>
+            <li>在左侧「环境」下拉切换当前环境；「变量」标签页可查看当前环境的键值，敏感字段默认遮蔽，点「管理」增删环境与变量。</li>
+            <li>在地址、参数、请求头、请求体和表单字段里写 <code>{{变量名}}</code>，发送时按「批量参数 → 当前环境 → 全局变量」取值；未定义的变量保持原样。全局变量对所有环境共享，同名环境变量覆盖全局；变量值里可嵌套引用其他变量。</li>
+            <li>变量可在「管理」弹窗按 <code>.env</code>（KEY=value）或 JSON 导入，也可导出 .env / 复制 JSON。</li>
             <li>内置动态变量：<code>{{$timestamp}}</code>（秒级时间戳）、<code>{{$timestampMs}}</code>（毫秒）、<code>{{$isoDate}}</code>、<code>{{$isoDateTime}}</code>、<code>{{$uuid}}</code>、<code>{{$randomInt}}</code>、<code>{{$randomInt(1,100)}}</code>、<code>{{$randomString}}</code>。</li>
           </ul>`,
         },
@@ -5679,7 +6106,7 @@ request.url = request.url + '&from=script'
             <li><b>保存</b>会把当前请求存入「已保存」：首次保存会弹出选择框，可输入名称并选择分组（也可直接新建分组），之后再次保存会直接更新原记录；<b>收藏</b>是独立标记，不会把请求从已保存或分组中移走，取消收藏也不会删除记录。</li>
             <li>从已保存删除会同时取消该请求的收藏，任何删除/移出操作都会先弹出确认框。</li>
             <li>侧边栏通过顶部「已保存 / 收藏夹 / 历史」切换，每个分类拥有完整列表空间；「已保存」按文件夹分组展示，点击分组可收起/展开；点击环境旁的「搜索」或按 <code>Ctrl + K</code> 可同时筛选历史记录、收藏夹和已保存数据。</li>
-            <li>每次发送（含批量运行）都会写入「历史记录」并保存当次响应；点击历史记录可回看当时的响应体、响应头与状态码。</li>
+            <li>每次发送（含批量运行）都会写入「历史记录」并保存当次响应；点击历史记录可回看当时的响应体、响应头与状态码。历史列表支持按关键词、方法和状态筛选，悬停可「副本」新开标签或「存为」已保存请求。</li>
           </ul>`,
         },
         {
@@ -5698,8 +6125,8 @@ request.url = request.url + '&from=script'
           icon: '✅',
           title: '断言、变量提取与批量运行',
           html: `<ul>
-            <li><b>断言</b> 标签页支持状态码、JSON 字段、响应头、包含、正则、耗时等校验，发送后自动评估。</li>
-            <li><b>提取变量</b> 可从 JSON、正则、响应头、状态码或响应体中取值并写回当前环境，供后续请求使用。</li>
+            <li><b>断言</b> 标签页支持状态码（等于 / 不等于 / 区间 / 2xx 成功）、JSON 字段（等于 / 包含 / 存在 / 类型为 / 数组长度 / 大小比较）、响应头（等于 / 不等于 / 包含 / 存在）、响应体包含 / 为空、正则匹配和耗时校验，发送后自动评估。</li>
+            <li><b>提取变量</b> 可从 JSON、正则、响应头、状态码或响应体中取值并写回当前环境；正则末尾加 <code>#2</code> 可取第 2 个捕获组，供后续请求使用。</li>
             <li><b>批量运行</b> 按顺序执行已保存请求；每条请求发送前重新读取当前环境变量，前一条提取的变量会立即供后续请求使用，适合「先登录取 token 再调业务接口」。</li>
             <li><b>参数文件批量</b>：在批量运行弹窗切换到「参数文件批量」，选择一个已保存请求和含多批参数的 CSV / TSV / JSON 文件，按文件顺序逐批发送；每次请求的批次参数、入参（方法 / URL / 请求头 / 请求体）和出参（状态码 / 耗时 / 响应头 / 响应体）都会记录在运行日志中，完成后自动保存为 JSON 到「下载」文件夹。
               <ul>
@@ -5802,19 +6229,31 @@ request.url = request.url + '&from=script'
 
 // ---------- 环境变量管理弹窗 ----------
 
+const GLOBAL_SCOPE = '__global__'
+
 function openVarsModal() {
   let draft: Environment[] = loadEnvs().map((e) => ({
     id: e.id,
     name: e.name,
     vars: e.vars.map((v) => ({ ...v })),
   }))
+  let draftGlobals: EnvVar[] = loadGlobals().map((v) => ({ ...v }))
   let selectedId = getActiveEnvId(draft)
   let box!: HTMLElement
   let nameInput!: HTMLInputElement
   let envSelect!: HTMLSelectElement
+  let addEnvBtn!: HTMLButtonElement
+  let delEnvBtn!: HTMLButtonElement
+  let importFile!: HTMLInputElement
   const rows: Array<{ row: HTMLElement; keyInput: HTMLInputElement; valInput: HTMLInputElement }> = []
 
+  const isGlobal = () => selectedId === GLOBAL_SCOPE
   const currentEnv = () => draft.find((e) => e.id === selectedId) ?? draft[0]
+  const currentVars = (): EnvVar[] => (isGlobal() ? draftGlobals : currentEnv().vars)
+  const setCurrentVars = (vars: EnvVar[]) => {
+    if (isGlobal()) draftGlobals = vars
+    else currentEnv().vars = vars
+  }
 
   const addRow = (k = '', v = '') => {
     const row = document.createElement('div')
@@ -5848,28 +6287,39 @@ function openVarsModal() {
     rows.push({ row, keyInput, valInput })
   }
 
-  const commitRows = () => {
-    const env = currentEnv()
-    if (!env) return
+  const collectRows = (): EnvVar[] => {
     const vars: EnvVar[] = []
     rows.forEach(({ keyInput, valInput }) => {
       const key = keyInput.value.trim()
       if (!key) return
       vars.push({ key, value: valInput.value })
     })
-    env.vars = vars
+    return vars
   }
+
+  const commitRows = () => setCurrentVars(collectRows())
 
   const renderRows = () => {
     box.innerHTML = ''
     rows.length = 0
-    const env = currentEnv()
-    env.vars.forEach((v) => addRow(v.key, v.value))
-    if (!env.vars.length) addRow()
+    currentVars().forEach((v) => addRow(v.key, v.value))
+    if (!currentVars().length) addRow()
+  }
+
+  const updateScopeControls = () => {
+    const global = isGlobal()
+    nameInput.classList.toggle('hidden', global)
+    addEnvBtn.classList.toggle('hidden', global)
+    delEnvBtn.classList.toggle('hidden', global)
+    nameInput.value = global ? '' : currentEnv().name
   }
 
   const refreshHeader = () => {
     envSelect.innerHTML = ''
+    const gOpt = document.createElement('option')
+    gOpt.value = GLOBAL_SCOPE
+    gOpt.textContent = '🌐 全局变量（所有环境共享）'
+    envSelect.appendChild(gOpt)
     draft.forEach((env) => {
       const opt = document.createElement('option')
       opt.value = env.id
@@ -5877,7 +6327,44 @@ function openVarsModal() {
       envSelect.appendChild(opt)
     })
     envSelect.value = selectedId
-    nameInput.value = currentEnv().name
+    updateScopeControls()
+  }
+
+  const mergeImport = (text: string) => {
+    const parsed = parseVarText(text)
+    if (!parsed.length) {
+      showToast('未解析到有效变量（支持 JSON 对象或 KEY=value）', 'error')
+      return
+    }
+    commitRows()
+    const existing = new Map(currentVars().map((v) => [v.key.trim(), v.value]))
+    parsed.forEach((v) => existing.set(v.key.trim(), v.value))
+    setCurrentVars(Array.from(existing.entries()).map(([key, value]) => ({ key, value })))
+    renderRows()
+    showToast(`已导入 ${parsed.length} 个变量（同名覆盖）`, 'success')
+  }
+
+  const exportEnvText = async () => {
+    commitRows()
+    const vars = currentVars()
+    if (!vars.length) {
+      showToast('当前作用域还没有变量可导出', 'error')
+      return
+    }
+    try {
+      const name = isGlobal() ? 'restlite-global-vars.env' : `restlite-${currentEnv().name}-vars.env`
+      const path = await api.exportBackupFile(toVarEnvText(vars), name)
+      showToast('已导出 .env 到「下载」文件夹', 'success')
+      await api.revealInFolder(path)
+    } catch (e) {
+      showToast(`导出失败：${String(e instanceof Error ? e.message : e)}`, 'error')
+    }
+  }
+
+  const copyJson = async () => {
+    commitRows()
+    const ok = await copyToClipboard(toVarJson(currentVars()))
+    showToast(ok ? '已复制变量 JSON' : '复制失败', ok ? 'success' : 'error')
   }
 
   openModal({
@@ -5886,17 +6373,17 @@ function openVarsModal() {
     build: (body) => {
       const hint = document.createElement('div')
       hint.className = 'modal-hint'
-      hint.textContent = '每个环境是一套独立的 {{变量名}}。在左侧顶部切换当前环境；发送请求时从当前环境取值，响应提取的结果也会写入当前环境。'
+      hint.textContent = '全局变量对所有环境生效；同名的环境变量会覆盖全局值。发送请求时按「批量参数 → 当前环境 → 全局」取值；响应提取的结果写入当前环境。变量值里可再引用其他变量，如 baseUrl={{host}}。'
       const bar = document.createElement('div')
       bar.className = 'env-editor-bar'
 
       envSelect = document.createElement('select')
       envSelect.className = 'modal-select env-edit-select'
-      envSelect.title = '切换要编辑的环境'
+      envSelect.title = '切换要编辑的作用域（全局或某个环境）'
       envSelect.addEventListener('change', () => {
         commitRows()
         selectedId = envSelect.value
-        nameInput.value = currentEnv().name
+        refreshHeader()
         renderRows()
       })
 
@@ -5904,12 +6391,13 @@ function openVarsModal() {
       nameInput.className = 'modal-input grow'
       nameInput.placeholder = '环境名称（可重命名）'
       nameInput.addEventListener('input', () => {
+        if (isGlobal()) return
         currentEnv().name = nameInput.value
         const opt = [...envSelect.options].find((o) => o.value === selectedId)
         if (opt) opt.textContent = nameInput.value.trim() || '未命名环境'
       })
 
-      const addEnvBtn = makeBtn('＋ 新建环境', 'btn-default modal-btn-small', () => {
+      addEnvBtn = makeBtn('＋ 新建环境', 'btn-default modal-btn-small', () => {
         commitRows()
         let n = 1
         let name = '新环境'
@@ -5923,7 +6411,7 @@ function openVarsModal() {
         nameInput.select()
       })
 
-      const delEnvBtn = makeBtn('删除环境', 'btn-danger-soft modal-btn-small', async () => {
+      delEnvBtn = makeBtn('删除环境', 'btn-danger-soft modal-btn-small', async () => {
         if (draft.length <= 1) {
           showToast('至少保留一个环境', 'error')
           return
@@ -5941,7 +6429,31 @@ function openVarsModal() {
 
       box = document.createElement('div')
       box.className = 'kv-container env-vars-box'
-      body.append(hint, bar, box, makeBtn('＋ 新增变量', 'btn-add-kv', () => addRow()))
+
+      const toolRow = document.createElement('div')
+      toolRow.className = 'env-import-bar'
+      const addVarBtn = makeBtn('＋ 新增变量', 'btn-add-kv', () => addRow())
+      const importBtn = makeBtn('导入 .env / JSON', 'btn-default modal-btn-small', () => {
+        importFile.value = ''
+        importFile.click()
+      })
+      const exportBtn = makeBtn('导出 .env', 'btn-default modal-btn-small', exportEnvText)
+      const copyJsonBtn = makeBtn('复制 JSON', 'btn-default modal-btn-small', copyJson)
+      importFile = document.createElement('input')
+      importFile.type = 'file'
+      importFile.accept = '.env,.json,.txt,text/plain,application/json'
+      importFile.className = 'hidden'
+      importFile.addEventListener('change', () => {
+        const f = importFile.files?.[0]
+        if (!f) return
+        const reader = new FileReader()
+        reader.onload = () => mergeImport(String(reader.result || ''))
+        reader.onerror = () => showToast('读取文件失败', 'error')
+        reader.readAsText(f)
+      })
+      toolRow.append(addVarBtn, importBtn, exportBtn, copyJsonBtn, importFile)
+
+      body.append(hint, bar, box, toolRow)
       refreshHeader()
       renderRows()
     },
@@ -5953,10 +6465,13 @@ function openVarsModal() {
           e.name = e.name.trim() || '未命名环境'
         })
         saveEnvs(draft)
-        localStorage.setItem(ACTIVE_ENV_KEY, selectedId)
+        saveGlobals(draftGlobals)
+        if (!isGlobal()) localStorage.setItem(ACTIVE_ENV_KEY, selectedId)
+        visibleEnvVars.clear()
         renderEnvSelect()
+        renderEnvVarsPanel()
         close()
-        showToast(`环境已保存，当前环境：${currentEnv().name}`, 'success')
+        showToast(isGlobal() ? '全局变量已保存' : `环境已保存，当前环境：${currentEnv().name}`, 'success')
       }),
     ],
   })
@@ -5977,7 +6492,7 @@ function openExtractModal() {
 
   const EXTRACT_TYPES: Array<[ExtractType, string, string]> = [
     ['json', 'JSON 路径', '路径，如 data.token 或 data.items[0].id'],
-    ['regex', '正则表达式', '如 "token":"([^"]+)" 或 /token=([a-z0-9]+)/'],
+    ['regex', '正则表达式', '如 "token":"([^"]+)"；#2 表示取第 2 个捕获组'],
     ['header', '响应头', '响应头名称，如 set-cookie'],
     ['status', '状态码', '无需填写表达式'],
     ['body', '整段响应体', '无需填写表达式'],
@@ -6971,7 +7486,7 @@ function openBatchModal() {
     }
     const vars = collectRequestTemplateVars(item)
     const cols = parsedParams?.columns ?? []
-    const envKeys = new Set(loadVars().map((v) => v.key.trim()).filter(Boolean))
+    const envKeys = new Set(resolveVarMap().keys())
     const lines: Array<{ text: string; cls?: string }> = []
     if (vars.length) {
       lines.push({ text: `请求模板变量：${vars.map((v) => `{{${v}}}`).join('、')}` })
@@ -7938,6 +8453,7 @@ async function buildBackup(): Promise<string> {
         response_body_size: h.response_body_size ?? 0,
       })),
       environments: loadEnvs(),
+      globals: loadGlobals(),
       active_env_id: getActiveEnvId(),
       vars: loadVars(),
       cookies: allCookies.map((c) => ({ host: c.host, name: c.name, value: c.value })),
@@ -8059,6 +8575,11 @@ async function importBackup(raw: string): Promise<BackupRestoreResult> {
     saveVars(vars)
     renderEnvSelect()
     varsRestored = vars.length > 0
+  }
+
+  if (Array.isArray(data.globals)) {
+    saveGlobals(normalizeVars(data.globals))
+    varsRestored = true
   }
 
   let settingsRestored = false
@@ -9025,6 +9546,7 @@ async function init() {
 
   // 初始化多标签页：优先恢复上次退出时的标签与草稿，否则创建第一个空白标签
   renderEnvSelect()
+  renderEnvVarsPanel()
   restoringTabs = true
   const restoredTabs = restoreTabsFromStorage()
   if (restoredTabs.length) {
@@ -9148,8 +9670,13 @@ async function init() {
     const sel = e.target as HTMLSelectElement
     localStorage.setItem(ACTIVE_ENV_KEY, sel.value)
     const env = loadEnvs().find((x) => x.id === sel.value)
+    visibleEnvVars.clear()
+    renderEnvVarsPanel()
     showToast(env ? `已切换环境：${env.name}` : '已切换环境', 'info')
   })
+
+  $('env-manage').addEventListener('click', openVarsModal)
+  $('env-add-var').addEventListener('click', openVarsModal)
 
   // 快捷键：F1 打开使用说明
   window.addEventListener('keydown', (e) => {
@@ -9209,6 +9736,22 @@ async function init() {
     if (!(await confirmModal('清空历史记录', '确定清空全部历史记录？'))) return
     await api.clearHistory()
     await refreshHistory()
+  })
+
+  const histQ = $('history-q') as HTMLInputElement
+  histQ.addEventListener('input', () => {
+    histFilter.q = histQ.value
+    renderHistory()
+  })
+  const histM = $('history-method') as HTMLSelectElement
+  histM.addEventListener('change', () => {
+    histFilter.method = histM.value
+    renderHistory()
+  })
+  const histS = $('history-status') as HTMLSelectElement
+  histS.addEventListener('change', () => {
+    histFilter.status = histS.value
+    renderHistory()
   })
 
   await refreshAll()

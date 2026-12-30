@@ -4,7 +4,7 @@
 
 RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试客户端，前端使用 **Vite + 原生 TypeScript**。目标是提供一个启动快、本地优先、界面简洁的轻量 API 调试工具，覆盖常用的请求调试、鉴权、环境变量、断言、变量提取、批量运行和报告导出场景。
 
-> 当前版本：`1.0.3`；当前安装包主要面向 Windows x64。
+> 当前版本：`1.2.0`；当前安装包主要面向 Windows x64。
 
 [仓库介绍](REPO_INTRO.md) · [发布记录](RELEASE_NOTES.md) · [许可证](LICENSE)
 
@@ -36,7 +36,10 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的桌面端 HTTP 调试�
 
 ### 环境变量与动态变量
 
-- 支持多环境管理，每个环境保存独立的 `{{变量名}}` 变量表。
+- 支持多环境管理，每个环境保存独立的 `{{变量名}}` 变量表；侧边栏「变量」面板可直接查看当前环境与全局变量的键值，敏感字段默认遮蔽、可一键切换显示、复制或删除，新增与批量编辑在「管理」弹窗中完成。
+- **全局变量**对所有环境共享；同名的环境变量会覆盖全局值。取值优先级从高到低：批量参数 → 当前环境变量 → 全局变量。面板中环境变量标注「覆盖全局」，被覆盖的全局变量标注「被环境覆盖」。
+- 变量值里可再引用其他变量（嵌套引用，最多展开 5 层以避免循环引用），例如 `baseUrl=https://{{host}}/api`。
+- 变量支持按 `.env`（`KEY=value`，`#` 注释）或 JSON 对象导入，也可导出为 `.env` 文件或复制为 JSON。
 - 地址、查询参数、请求头、请求体、表单字段和前置脚本中均可使用变量占位符。
 - 内置动态变量：
 
@@ -75,8 +78,10 @@ return { url, method, headers, body }
 - **已保存**：把请求保存到分组文件夹；首次保存时可选择分组或新建分组，也可为请求添加多个标签。
 - **标签**：保存或后续在列表项上点击「标签」即可维护多标签；列表项展示标签徽标，侧栏顶部按标签 chips 点击筛选，支持再次点击取消筛选。
 - **排序**：已保存列表可在「最近更新」和「名称 A→Z」之间切换，偏好自动保留。
+- **分组管理**：分组标题悬停可重命名；列表项点击「移动」可把请求改放到其他分组，或移回未分组。
 - **收藏夹**：收藏只是独立标记，不会把请求从已保存或分组中移走；取消收藏也不会删除记录。
 - **历史记录**：每次发送都会保存本次请求入参与响应出参快照，包括方法、地址、请求头、请求体、选项、状态码、耗时、响应头和响应体；点击历史可回看当时的完整请求与响应。
+- **历史筛选与复用**：历史列表可按 URL/方法关键词、请求方法、响应状态（成功 2xx / 失败 4xx·5xx / 无响应）筛选；每条记录可「副本」在新标签页打开，或「存为」直接保存到已保存请求。
 - 侧边栏支持收起/展开分组；全局搜索可同时筛选历史记录、收藏夹和已保存请求。
 - 从已保存删除会同时取消收藏；删除和移出操作都会弹出确认框。
 
@@ -91,8 +96,13 @@ return { url, method, headers, body }
 
 ### 断言与变量提取
 
-- **断言**支持状态码、JSON 字段、响应头、包含文本、正则表达式、响应耗时等校验。
-- **变量提取**支持从 JSON、正则表达式、响应头、状态码、响应体中取值，并写回当前环境。
+- **断言**覆盖：
+  - 状态码：等于、不等于、小于 / 大于 / 小于等于 / 大于等于、2xx 成功；
+  - JSON 字段：等于、不等于、包含、存在、类型为（string / number / boolean / array / object / null）、数组长度、大小比较；
+  - 响应头：等于、不等于、包含、存在；
+  - 响应体：包含文本、为空；
+  - 正则表达式匹配、响应耗时（毫秒）比较。
+- **变量提取**支持从 JSON、正则表达式、响应头、状态码、响应体中取值，并写回当前环境；正则末尾用 `#2` 指定提取第 2 个捕获组（缺省取第 1 组）。
 - 提取出的变量可直接供后续请求使用，适合“先登录获取 Token，再调用业务接口”的链路。
 
 ### 批量运行与测试报告
@@ -118,7 +128,7 @@ return { url, method, headers, body }
 
 - 从 curl 命令解析并填入编辑器。
 - 导入 OpenAPI 3、Swagger 2、Postman Collection v2.x JSON，批量生成已保存请求并自动创建分组。
-- 导出本地数据备份：已保存请求、收藏、文件夹、历史入参与出参快照、环境变量和请求设置打包为 JSON。
+- 导出本地数据备份：已保存请求、收藏、文件夹、历史入参与出参快照、环境变量与全局变量、请求设置打包为 JSON。
 - 从备份恢复时只追加数据，不覆盖已有记录。
 
 ### WebSocket 与 SSE
@@ -200,12 +210,12 @@ https://example.com/events?token={{token}}
 
 ```json
 {
-  "version": "1.0.3",
-  "notes": "本次更新包含代码片段生成与问题修复。",
-  "pub_date": "2026-12-30T10:00:00+08:00",
+  "version": "1.2.0",
+  "notes": "本次更新包含全局变量、断言增强与历史复用。",
+  "pub_date": "2026-12-30T15:03:02+08:00",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_1.0.3_x64_en-US.msi",
+      "url": "https://github.com/chuang1234/restlite/releases/latest/download/RestLite_1.2.0_x64_en-US.msi",
       "signature": "<粘贴对应 .sig 文件的完整内容>"
     }
   }
@@ -394,8 +404,8 @@ order_sn_list
 
 前端通过 Tauri `invoke` 调用 Rust 命令，主要命令包括：
 
-- 文件夹：`list_folders`、`create_folder`、`delete_folder`
-- 已保存请求：`list_saved`、`save_saved`、`delete_saved`、`set_favorite`、`list_favorites`、`set_saved_tags`
+- 文件夹：`list_folders`、`create_folder`、`delete_folder`、`rename_folder`
+- 已保存请求：`list_saved`、`save_saved`、`delete_saved`、`set_favorite`、`list_favorites`、`set_saved_tags`、`set_saved_folder`
 - 历史与示例：`list_history`、`get_history_response`、`list_examples`、`save_example`、`delete_example`、`clear_history`
 - Cookie：`list_cookies`、`set_cookie`、`delete_cookie`、`clear_cookies`
 - 导入导出：`import_history`、`export_backup_file`、`reveal_in_folder`

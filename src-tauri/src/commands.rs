@@ -266,6 +266,51 @@ pub fn delete_folder(state: State<'_, AppState>, id: i64) -> Result<(), String> 
     Ok(())
 }
 
+#[tauri::command]
+pub fn rename_folder(state: State<'_, AppState>, id: i64, name: String) -> Result<Folder, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("文件夹名称不能为空".into());
+    }
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let affected = conn
+        .execute(
+            "UPDATE folders SET name = ?2 WHERE id = ?1",
+            (id, &name),
+        )
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                format!("文件夹「{}」已存在", name)
+            } else {
+                e.to_string()
+            }
+        })?;
+    if affected == 0 {
+        return Err("分组不存在或已被删除".into());
+    }
+    Ok(Folder {
+        id,
+        name,
+        created_at: now_millis(),
+    })
+}
+
+#[tauri::command]
+pub fn set_saved_folder(
+    state: State<'_, AppState>,
+    id: i64,
+    folder_id: Option<i64>,
+) -> Result<bool, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let affected = conn
+        .execute(
+            "UPDATE saved_requests SET folder_id = ?2, updated_at = ?3 WHERE id = ?1",
+            (id, folder_id, now_millis()),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(affected > 0)
+}
+
 // ---------- 保存的请求（归档 / 收藏） ----------
 
 #[tauri::command]

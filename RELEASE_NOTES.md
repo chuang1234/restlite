@@ -1,12 +1,12 @@
-# RestLite 1.0.3 Release Notes
+# RestLite 1.1.0 Release Notes
 
 ## 发布标题
 
-**RestLite 1.0.3 — 代码片段生成与真实请求预览**
+**RestLite 1.1.0 — 请求标签与排序、Cookie 持久化、敏感脱敏**
 
 ## 发布概览
 
-RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先桌面 API 调试工具。当前版本提供完整的本地请求调试界面，覆盖 HTTP 接口调试、鉴权与会话 Cookie、多环境变量、前置脚本、收藏分组、历史回看、断言与变量提取、批量运行、报告导出、导入备份，以及 WebSocket / SSE 长连接调试。
+RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先桌面 API 调试工具。当前版本提供完整的本地请求调试界面，覆盖 HTTP 接口调试、鉴权与会话 Cookie、多环境变量、前置脚本、收藏分组、标签与排序、历史回看、断言与变量提取、批量运行、报告导出、导入备份，以及 WebSocket / SSE 长连接调试。
 
 当前版本优先面向 **Windows x64** 桌面环境；所有请求记录、收藏、分组、历史、环境变量和设置均保存在本机，不主动上传云端。
 
@@ -14,11 +14,11 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先�
 
 | 产物 | 说明 |
 |---|---|
-| `RestLite_1.0.3_x64_en-US.msi` | Windows x64 MSI 安装包，用于应用内更新 |
-| `RestLite_1.0.3_x64_en-US.msi.sig` | MSI 更新包签名文件 |
+| `RestLite_1.1.0_x64_en-US.msi` | Windows x64 MSI 安装包，用于应用内更新 |
+| `RestLite_1.1.0_x64_en-US.msi.sig` | MSI 更新包签名文件 |
 | `latest.json` | Tauri 更新清单 |
 | `restlite.exe` | 便携可执行文件，可直接运行 |
-| `RestLite_1.0.3_x64-setup.exe` | 可选 NSIS 安装包 |
+| `RestLite_1.1.0_x64-setup.exe` | 可选 NSIS 安装包 |
 
 > 发布前请基于最终提交重新执行 `npx tauri build`，确认附件为最新代码构建；如需校验安装包，可在 Windows PowerShell 中执行 `Get-FileHash <文件路径> -Algorithm SHA256`。
 
@@ -38,7 +38,14 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先�
 - 支持无鉴权、Bearer Token、Basic Auth、API Key 和自定义请求头。
 - 鉴权信息会写入当前请求头，并随请求一起保存。
 - 服务端通过 `Set-Cookie` 下发的 Cookie 会在当前会话内自动携带。
-- 可在设置面板查看、新增、删除或清空会话 Cookie。
+- Cookie 已持久化到本地 SQLite，启动时自动加载，新增、删除、清空与 `Set-Cookie` 下发都会同步落库，重启应用后仍然保留；备份导出 / 导入会一并带上 Cookie。
+- 敏感凭证（Authorization、Cookie、Token、密码、密钥等）的值默认打码显示，真实值仍保留用于发送、保存与重放；可在设置中关闭掩码。
+
+### 请求标签与排序
+
+- 已保存请求支持多个标签，标签以逗号、顿号、分号或回车分隔，自动去重去空。
+- 列表项展示标签徽标，侧栏顶部按标签生成可点击的筛选 chips（带数量），点击当前标签可取消筛选。
+- 已保存列表可在「最近更新」与「名称 A→Z」之间排序，偏好自动保留；列表项悬停可随时编辑标签。
 
 ### 环境变量、动态变量与前置脚本
 
@@ -110,7 +117,7 @@ RestLite 是一个基于 **Tauri v2 + Rust + SQLite** 的轻量、本地优先�
 
 ### MSI 安装包
 
-1. 下载 `RestLite_1.0.3_x64_en-US.msi`。
+1. 下载 `RestLite_1.1.0_x64_en-US.msi`。
 2. 双击安装包，按向导完成安装。
 3. 从开始菜单或安装目录启动 RestLite。
 
@@ -141,7 +148,7 @@ npx tauri build --bundles msi
 ## 已知限制
 
 - 当前发布产物主要面向 Windows x64，尚未提供 macOS 和 Linux 安装包。
-- Cookie 当前为会话级内存存储，重启应用后清空，不维护跨会话完整 Cookie Jar。
+- Cookie 为按 host/name 维护的轻量 Cookie Jar，不维护完整跨域策略（Path、SameSite、过期时间等）。
 - 暂无团队云端同步、多人协作和接口共享能力。
 - 暂无 Mock Server、定时任务和 Webhook 触发能力。
 - OpenAPI / Swagger / Postman 导入覆盖常见路径、方法、参数和请求体，但未完整实现 OpenAPI 全量 Schema 校验。

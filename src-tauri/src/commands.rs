@@ -206,6 +206,12 @@ pub struct HttpResponse {
     pub content_type: String,
     pub body_size: usize,
     pub duration_ms: i64,
+    #[serde(default)]
+    pub ttfb_ms: i64,
+    #[serde(default)]
+    pub body_ms: i64,
+    #[serde(default)]
+    pub final_url: String,
 }
 
 fn now_millis() -> i64 {
@@ -787,6 +793,57 @@ pub fn export_backup_file(content: String, filename: String) -> Result<String, S
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// 允许作为响应文件保存的常见扩展名（含二进制类型）。
+const RESPONSE_FILE_EXTS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".pdf", ".zip", ".gz",
+    ".tar", ".tar.gz", ".mp3", ".mp4", ".bin", ".csv", ".json", ".txt", ".xml",
+    ".woff", ".woff2",
+];
+
+/// 把二进制响应（base64）解码后写入本机「下载」文件夹，返回完整文件路径；同名自动追加序号避免覆盖。
+#[tauri::command]
+pub fn save_response_file(filename: String, base64: String) -> Result<String, String> {
+    let mut name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .map(|c| if c == ' ' { '_' } else { c })
+        .collect();
+    let lower = name.to_lowercase();
+    let has_ext = RESPONSE_FILE_EXTS.iter().any(|e| lower.ends_with(e));
+    if name.is_empty() {
+        name = format!("restlite-response-{}.bin", now_millis());
+    } else if !has_ext {
+        name.push_str(".bin");
+    }
+
+    let dir = backup_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建导出目录：{}", e))?;
+    let bytes = base64_decode(&base64)?;
+
+    let mut path = dir.join(&name);
+    if path.exists() {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "response".to_string());
+        let ext = path
+            .extension()
+            .map(|s| format!(".{}", s.to_string_lossy()))
+            .unwrap_or_default();
+        let mut i = 1;
+        loop {
+            let candidate = dir.join(format!("{}_{}{}", stem, i, ext));
+            if !candidate.exists() {
+                path = candidate;
+                break;
+            }
+            i += 1;
+        }
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入文件失败：{}", e))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// 在系统文件管理器中定位刚导出的备份文件。
 #[tauri::command]
 pub fn reveal_in_folder(path: String) -> Result<(), String> {
@@ -1323,6 +1380,7 @@ async fn send_request_inner(
             break resp;
         };
 
+        let t_head = Instant::now();
         let status = resp.status().as_u16();
         let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
         let headers_out = resp
@@ -1346,6 +1404,8 @@ async fn send_request_inner(
             _ = wait_cancelled(cancel.clone()) => return Err("请求已取消".into()),
         };
         let duration_ms = start.elapsed().as_millis() as i64;
+        let ttfb_ms = t_head.duration_since(start).as_millis() as i64;
+        let body_ms = (duration_ms - ttfb_ms).max(0);
         let body_size = bytes.len();
         let is_binary = !is_textual_response(&content_type, &bytes);
         let body = if is_binary {
@@ -1365,6 +1425,9 @@ async fn send_request_inner(
                 content_type,
                 body_size,
                 duration_ms,
+                ttfb_ms,
+                body_ms,
+                final_url: final_url.clone(),
             },
             final_url,
         ))
@@ -1419,7 +1482,7 @@ async fn send_request_inner(
 /// 根据请求体类型推导默认的 Content-Type；未知类型返回 None（不主动设置）。
 fn default_content_type(body_type: &str) -> Option<&'static str> {
     match body_type {
-        "json" => Some("application/json"),
+        "json" | "graphql" => Some("application/json"),
         "text" => Some("text/plain; charset=utf-8"),
         "form-data" => Some("multipart/form-data"),
         _ => None,
@@ -1442,6 +1505,7 @@ mod tests {
     #[test]
     fn content_type_by_body_type() {
         assert_eq!(default_content_type("json"), Some("application/json"));
+        assert_eq!(default_content_type("graphql"), Some("application/json"));
         assert_eq!(default_content_type("text"), Some("text/plain; charset=utf-8"));
         assert_eq!(default_content_type("form-data"), Some("multipart/form-data"));
         assert_eq!(default_content_type("raw"), None);
@@ -1500,5 +1564,20 @@ mod tests {
         assert!(!is_textual_response("image/png", b"\x89PNG"));
         assert!(!is_textual_response("", b"\x89PNG"));
         assert!(!is_textual_response("application/octet-stream", b"abc"));
+    }
+
+    #[test]
+    fn save_response_file_roundtrip_and_no_overwrite() {
+        use std::fs;
+        let sample = b"unit-test-bytes-0123456789";
+        let enc = base64_encode(sample);
+        let p1 = save_response_file("restlite-unit-tmp.bin".to_string(), enc.clone()).unwrap();
+        assert_eq!(fs::read(&p1).unwrap(), sample);
+        // 同名再次保存不应覆盖已有文件，应生成新文件
+        let p2 = save_response_file("restlite-unit-tmp.bin".to_string(), enc).unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read(&p2).unwrap(), sample);
+        let _ = fs::remove_file(&p1);
+        let _ = fs::remove_file(&p2);
     }
 }

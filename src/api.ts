@@ -149,6 +149,12 @@ export interface HttpResponse {
   content_type: string
   body_size: number
   duration_ms: number
+  /** 首字节耗时（含 DNS/连接/TLS/等待响应头），旧记录可能缺失 */
+  ttfb_ms?: number
+  /** 接收响应体耗时，旧记录可能缺失 */
+  body_ms?: number
+  /** 重定向后最终地址 */
+  final_url?: string
 }
 
 export interface HistoryImportEntry {
@@ -201,6 +207,8 @@ export const api = {
   importHistory: (entries: HistoryImportEntry[]) => invoke<number>('import_history', { entries }),
   exportBackupFile: (content: string, filename: string) =>
     invoke<string>('export_backup_file', { content, filename }),
+  saveResponseFile: (filename: string, base64: string) =>
+    invoke<string>('save_response_file', { filename, base64 }),
   revealInFolder: (path: string) => invoke<void>('reveal_in_folder', { path }),
   sendRequest: (input: SendRequestInput) => invoke<HttpResponse>('send_request', { input }),
   cancelRequest: (requestId: number) => invoke<boolean>('cancel_request', { requestId }),

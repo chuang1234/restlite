@@ -84,6 +84,15 @@ interface Environment {
   vars: EnvVar[]
 }
 
+interface LastRequestSnapshot {
+  method: string
+  url: string
+  headers: Array<[string, string]>
+  bodyType: string
+  body: string
+  formFields: FormField[]
+}
+
 interface RequestTab {
   id: string
   savedId: number | null
@@ -104,6 +113,7 @@ interface RequestTab {
   tags: string[]
   inFlightId: number | null
   response: HttpResponse | null
+  lastRequest: LastRequestSnapshot | null
   assertResults: AssertResult[] | null
   extractSummary: string
   connState: ConnState
@@ -124,7 +134,7 @@ interface AppSettings {
   maskSensitive: boolean
 }
 
-const APP_VERSION = '1.3.0'
+const APP_VERSION = '1.4.0'
 let updateInFlight = false
 
 type AvailableUpdate = NonNullable<Awaited<ReturnType<typeof checkForUpdate>>>
@@ -436,6 +446,7 @@ function createBlankTab(): RequestTab {
     tags: [],
     inFlightId: null,
     response: null,
+    lastRequest: null,
     assertResults: null,
     extractSummary: '',
     connState: 'idle',
@@ -530,7 +541,7 @@ function restoreTabsFromStorage(): RequestTab[] {
   }
   if (!raw || !Array.isArray(raw.tabs)) return []
   const allowedMethods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']
-  const allowedBodyTypes = ['raw', 'json', 'text', 'form-data']
+  const allowedBodyTypes = ['raw', 'json', 'graphql', 'text', 'form-data']
   const allowedModes: RequestMode[] = ['http', 'ws', 'sse']
   const seen = new Set<string>()
   const restored: RequestTab[] = []
@@ -2309,9 +2320,13 @@ function setFormRows(fields: FormField[], ensureEmpty = true) {
 function updateBodyMode() {
   const type = ($('body-type') as HTMLSelectElement).value
   const isForm = type === 'form-data'
+  const isGraphql = isGraphqlBody(type)
   $('form-editor').classList.toggle('hidden', !isForm)
   document.querySelector('.body-editor')?.classList.toggle('hidden', isForm)
-  $('format-json').classList.toggle('hidden', isForm)
+  $('graphql-editor').classList.toggle('hidden', !isGraphql)
+  $('format-json').classList.toggle('hidden', isForm || isGraphql)
+  const input = $('body-input') as HTMLTextAreaElement
+  input.placeholder = isGraphql ? 'GraphQL 查询，例如 query { user(id: "1") { name } }' : '请求体内容'
   if (!isForm) updateBodyHighlight()
 }
 
@@ -2905,6 +2920,11 @@ function setBodyForDraft(bodyType: string, body: string, fields?: FormField[]) {
     }
     setFormRows(list)
     ;($('body-input') as HTMLTextAreaElement).value = ''
+  } else if (isGraphqlBody(bodyType)) {
+    const { query, varsText } = parseGraphqlBody(body)
+    ;($('body-input') as HTMLTextAreaElement).value = query
+    const varsEl = $('graphql-vars') as HTMLTextAreaElement | null
+    if (varsEl) varsEl.value = varsText
   } else {
     ;($('body-input') as HTMLTextAreaElement).value = body
   }
@@ -2944,7 +2964,7 @@ function updateActiveTabDraft() {
   tab.method = ($('method') as HTMLSelectElement).value
   tab.url = ($('url') as HTMLInputElement).value
   tab.bodyType = ($('body-type') as HTMLSelectElement).value
-  tab.body = ($('body-input') as HTMLTextAreaElement).value
+  tab.body = collectEditorBody()
   tab.headers = kvRowsAll($('headers-rows'))
   tab.params = kvRowsAll($('params-rows'))
   if (tab.bodyType === 'form-data') tab.formFields = collectFormFields()
@@ -3165,6 +3185,9 @@ function updateSendButton(tab: RequestTab = activeTab()) {
     btn.title = '发送请求（Ctrl+Enter）'
   }
   btn.disabled = false
+  const closeBtn = $('close-conn') as HTMLButtonElement
+  const showClose = tab.mode === 'ws' && tab.connState === 'open'
+  closeBtn.classList.toggle('hidden', !showClose)
   syncAuthBtn(tab)
 }
 
@@ -3345,6 +3368,15 @@ function connectSse(tab: RequestTab) {
     setConnStatus(tab, 'error')
     addConnMessage(tab, 'error', 'SSE 连接发生错误或已断开；浏览器 EventSource 无法手动设置自定义请求头。')
   })
+}
+
+function onCloseConn() {
+  const tab = activeTab()
+  closeConnection(tab.id)
+  setConnStatus(tab, 'closed')
+  addConnMessage(tab, 'system', '已手动断开连接')
+  showToast('已断开 WebSocket 连接', 'info')
+  updateSendButton(tab)
 }
 
 function handleConnAction() {
@@ -3528,6 +3560,7 @@ function loadFromSaved(item: SavedRequest) {
   tab.signConfig = normalizeSignConfig(item.sign_config)
   tab.tags = parseTags(item.tags)
   tab.response = null
+  tab.lastRequest = null
   tab.assertResults = null
   tab.extractSummary = ''
   tab.inFlightId = null
@@ -3570,6 +3603,14 @@ async function loadFromHistory(entry: HistoryEntry, forceNew = false) {
   tab.preScript = ''
   tab.signConfig = defaultSignConfig()
   tab.response = null
+  tab.lastRequest = {
+    method: snapshot.method ?? entry.method ?? 'GET',
+    url: snapshot.url ?? entry.url,
+    headers: (snapshot.headers ?? []).map(([k, v]) => [k, v] as [string, string]),
+    bodyType: snapshot.body_type ?? 'raw',
+    body: snapshot.body ?? '',
+    formFields: tab.formFields,
+  }
   tab.assertResults = null
   tab.extractSummary = ''
   tab.inFlightId = null
@@ -3801,7 +3842,7 @@ function buildSourceFromDom(): PayloadSource | null {
     headers: kvRowsAll($('headers-rows')),
     params: kvRowsAll($('params-rows')),
     bodyType,
-    body: ($('body-input') as HTMLTextAreaElement).value,
+    body: collectEditorBody(),
     formFields: bodyType === 'form-data' ? collectFormFields() : [],
     options: activeTab().options,
   }
@@ -3856,6 +3897,7 @@ async function onSend() {
     const scripted = await runPreScript(tab.preScript || '', rawSource)
     await applySignConfig(tab.signConfig, scripted.source)
     payload = buildRequestPayload(scripted.source)
+    tab.lastRequest = snapshotPayload(payload)
     if (scripted.logs.length) {
       const last = scripted.logs.slice(-3).join(' · ')
       showToast(`脚本输出：${last}`, 'info')
@@ -4081,7 +4123,7 @@ function updateBodyHighlight() {
   if (!input || !pre) return
   const text = input.value
   const type = ($('body-type') as HTMLSelectElement | null)?.value ?? 'raw'
-  const jsonMode = type === 'json' || isJsonText(text)
+  const jsonMode = type === 'json' || (!isGraphqlBody(type) && isJsonText(text))
   if (jsonMode) {
     let matched: [number, number] | null = null
     const caret = input.selectionStart ?? 0
@@ -4215,12 +4257,121 @@ function renderBinaryResponse(res: HttpResponse) {
   }
 }
 
+function snapshotPayload(payload: SendRequestInput): LastRequestSnapshot {
+  return {
+    method: payload.method,
+    url: payload.url,
+    headers: payload.headers.map(([k, v]) => [k, v] as [string, string]),
+    bodyType: payload.body_type || 'raw',
+    body: payload.body ?? '',
+    formFields: payload.form_data ?? [],
+  }
+}
+
+function formatResponseTime(res: HttpResponse): string {
+  const size = formatBytes(res.body_size)
+  const hasSeg =
+    typeof res.ttfb_ms === 'number' &&
+    typeof res.body_ms === 'number' &&
+    res.duration_ms > 0
+  if (hasSeg) {
+    return `总耗时 ${res.duration_ms} ms · 首字节 ${res.ttfb_ms} ms · 接收体 ${res.body_ms} ms · ${size}`
+  }
+  return `耗时 ${res.duration_ms} ms · ${size}`
+}
+
+function reqEmptyBox(text: string): HTMLElement {
+  const div = document.createElement('div')
+  div.className = 'req-empty'
+  div.textContent = text
+  return div
+}
+
+function renderRequestBody(snap: LastRequestSnapshot | null) {
+  const box = $('resp-request')
+  box.innerHTML = ''
+  if (!snap) {
+    box.appendChild(reqEmptyBox('暂无可展示的请求内容'))
+    return
+  }
+  const line = document.createElement('div')
+  line.className = 'req-line'
+  const badge = document.createElement('span')
+  badge.className = `method-badge m-${snap.method.toLowerCase()}`
+  badge.textContent = snap.method
+  const urlSpan = document.createElement('span')
+  urlSpan.className = 'req-url'
+  urlSpan.textContent = snap.url
+  line.appendChild(badge)
+  line.appendChild(urlSpan)
+  box.appendChild(line)
+
+  if (snap.bodyType === 'form-data') {
+    if (!snap.formFields.length) {
+      box.appendChild(reqEmptyBox('无表单字段'))
+      return
+    }
+    snap.formFields.forEach((f) => {
+      const div = document.createElement('div')
+      div.className = 'header-line'
+      if (f.file_name) {
+        div.innerHTML = `<b>${escapeHtml(f.key)}</b>：文件 <span class="req-file">@${escapeHtml(f.file_name)}</span>`
+      } else {
+        div.innerHTML = `<b>${escapeHtml(f.key)}</b>：${escapeHtml(f.value)}`
+      }
+      box.appendChild(div)
+    })
+    return
+  }
+
+  if (isGraphqlBody(snap.bodyType)) {
+    const { query, varsText } = parseGraphqlBody(snap.body)
+    if (query.trim()) {
+      const qPre = document.createElement('pre')
+      qPre.className = 'resp-body req-body'
+      qPre.textContent = query
+      box.appendChild(qPre)
+    }
+    if (varsText.trim()) {
+      const vLabel = document.createElement('div')
+      vLabel.className = 'graphql-label'
+      vLabel.textContent = 'Variables'
+      const vPre = document.createElement('pre')
+      vPre.className = 'resp-body req-body'
+      vPre.innerHTML = highlightJson(varsText)
+      box.append(vLabel, vPre)
+    }
+    if (!query.trim() && !varsText.trim()) box.appendChild(reqEmptyBox('该请求无请求体'))
+    return
+  }
+
+  if (!snap.body || !snap.body.trim()) {
+    box.appendChild(reqEmptyBox('该请求无请求体'))
+    return
+  }
+  const pre = document.createElement('pre')
+  pre.className = 'resp-body req-body'
+  let pretty = snap.body
+  let isJson = false
+  if (snap.bodyType === 'json') {
+    try {
+      pretty = JSON.stringify(JSON.parse(snap.body), null, 2)
+      isJson = true
+    } catch {
+      // 非 JSON
+    }
+  }
+  if (isJson) pre.innerHTML = highlightJson(pretty)
+  else pre.textContent = snap.body
+  box.appendChild(pre)
+}
+
 function renderResponse(res: HttpResponse) {
   const statusEl = $('resp-status')
   const isFailed = res.status === 0
   statusEl.textContent = isFailed ? (res.status_text || '请求失败') : `${res.status} ${res.status_text}`
   statusEl.className = `status-badge ${isFailed ? 'err' : res.status < 300 ? 'ok' : res.status < 500 ? 'warn' : 'err'}`
-  ;($('resp-time') as HTMLSpanElement).textContent = `耗时 ${res.duration_ms} ms · ${formatBytes(res.body_size)}`
+  ;($('resp-time') as HTMLSpanElement).textContent = formatResponseTime(res)
 
   const pre = $('resp-body') as HTMLPreElement
   const binaryBox = $('resp-binary')
@@ -4235,7 +4386,6 @@ function renderResponse(res: HttpResponse) {
     binaryBox.classList.remove('hidden')
     renderBinaryResponse(res)
     downloadLink.classList.remove('hidden')
-    downloadLink.href = `data:${res.content_type || 'application/octet-stream'};base64,${res.body}`
     downloadLink.download = `response.${extensionForContentType(res.content_type)}`
   } else {
     binaryBox.classList.add('hidden')
@@ -4268,14 +4418,16 @@ function renderResponse(res: HttpResponse) {
     div.innerHTML = `<b>${escapeHtml(k)}</b>: ${escapeHtml(v)}`
     headBox.appendChild(div)
   })
+  renderRequestBody(activeTab()?.lastRequest ?? null)
 }
 
-function activateResponseTab(tab: 'body' | 'headers' | 'asserts') {
+function activateResponseTab(tab: 'body' | 'request' | 'headers' | 'asserts') {
   document.querySelectorAll('.response-tabs button').forEach((b) => {
     const el = b as HTMLElement
     el.classList.toggle('active', el.dataset.rtab === tab)
   })
   $('resp-body-wrap').classList.toggle('hidden', tab !== 'body')
+  $('resp-request').classList.toggle('hidden', tab !== 'request')
   $('resp-headers').classList.toggle('hidden', tab !== 'headers')
   $('resp-asserts').classList.toggle('hidden', tab !== 'asserts')
 }
@@ -4294,6 +4446,7 @@ function resetResponseView(statusText = '未发送') {
   $('resp-binary').replaceChildren()
   $('resp-headers').replaceChildren()
   $('resp-asserts').replaceChildren()
+  renderRequestBody(null)
   $('assert-badge').classList.add('hidden')
   $('extract-info').textContent = ''
   activateResponseTab('body')
@@ -4568,6 +4721,7 @@ function applyExampleToPreview(ex: ResponseExample) {
     duration_ms: ex.duration_ms,
   }
   tab.response = res
+  tab.lastRequest = null
   tab.assertResults = null
   tab.extractSummary = ''
   renderResponse(res)
@@ -5304,6 +5458,54 @@ function compactJsonBody(bodyType: string, body: string): string {
   }
 }
 
+function isGraphqlBody(type: string): boolean {
+  return type === 'graphql'
+}
+
+/** 把 GraphQL 的 query 与 variables 文本封装为标准 GraphQL 请求体 JSON */
+function buildGraphqlBody(query: string, varsText: string): string {
+  const obj: Record<string, unknown> = { query }
+  const varsTrim = varsText.trim()
+  if (varsTrim) {
+    try {
+      obj.variables = JSON.parse(varsTrim)
+    } catch {
+      // variables 非法 JSON 时不强行放入，避免破坏请求体结构
+    }
+  }
+  return JSON.stringify(obj)
+}
+
+/** 从封装 JSON 解析回 query 与 variables 文本（容错兼容旧的纯文本 body） */
+function parseGraphqlBody(body: string): { query: string; varsText: string } {
+  const text = (body || '').trim()
+  if (!text) return { query: '', varsText: '' }
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed && typeof parsed === 'object' && typeof parsed.query === 'string') {
+      const vars = parsed.variables
+      return {
+        query: parsed.query,
+        varsText: vars === undefined || vars === null ? '' : JSON.stringify(vars, null, 2),
+      }
+    }
+  } catch {
+    // 非 JSON 视为纯 query
+  }
+  return { query: body || '', varsText: '' }
+}
+
+/** 采集当前编辑器 body：GraphQL 封装为标准 JSON，其余直接取文本 */
+function collectEditorBody(): string {
+  const type = ($('body-type') as HTMLSelectElement).value
+  if (isGraphqlBody(type)) {
+    const query = ($('body-input') as HTMLTextAreaElement).value
+    const varsEl = $('graphql-vars') as HTMLTextAreaElement | null
+    return buildGraphqlBody(query, varsEl ? varsEl.value : '')
+  }
+  return ($('body-input') as HTMLTextAreaElement).value
+}
+
 function tryFormatJson(text: string): { ok: true; value: string } | { ok: false; error: string } {
   try {
     return { ok: true, value: JSON.stringify(JSON.parse(text), null, 2) }
@@ -5372,7 +5574,7 @@ function buildInputText(): string {
       return JSON.stringify(obj, null, 2)
     }
   }
-  const body = ($('body-input') as HTMLTextAreaElement).value.trim()
+  const body = collectEditorBody().trim()
   if (body) {
     const formatted = tryFormatJson(body)
     return formatted.ok ? formatted.value : body
@@ -5413,7 +5615,7 @@ interface SnippetRequest {
 
 function snippetContentType(headers: Array<[string, string]>, bodyType: string): string | null {
   if (headers.some(([k]) => k.toLowerCase() === 'content-type')) return null
-  if (bodyType === 'json') return 'application/json'
+  if (bodyType === 'json' || bodyType === 'graphql') return 'application/json'
   if (bodyType === 'text') return 'text/plain; charset=utf-8'
   return null
 }
@@ -5520,7 +5722,7 @@ function jsFormDecl(fields: FormField[]): string {
 function jsBody(req: SnippetRequest): string {
   if (req.bodyType === 'form-data') return jsFormDecl(req.formFields)
   const parsed = tryParseJsonBody(req.body)
-  if (parsed !== undefined && req.bodyType === 'json') {
+  if (parsed !== undefined && (req.bodyType === 'json' || req.bodyType === 'graphql')) {
     return `JSON.stringify(${JSON.stringify(parsed, null, 2)})`
   }
   return JSON.stringify(req.body)
@@ -5583,7 +5785,7 @@ function generatePython(req: SnippetRequest): string {
     }
   } else if (req.body.trim()) {
     const parsed = tryParseJsonBody(req.body)
-    if (parsed !== undefined && req.bodyType === 'json') {
+    if (parsed !== undefined && (req.bodyType === 'json' || req.bodyType === 'graphql')) {
       lines.push('', 'import json', `payload = json.loads(r'''${req.body.replace(/'''/g, "\\'")}''')`)
       args.push('json=payload')
     } else {
@@ -5724,6 +5926,27 @@ async function openCodeSnippetsModal() {
   })
 }
 
+let downloadingResp = false;
+
+async function onDownloadResponse() {
+  if (downloadingResp) return;
+  if (!lastBinary) {
+    showToast('暂无可下载的响应，请先发送请求', 'error');
+    return;
+  }
+  const ext = extensionForContentType(lastBinary.contentType);
+  const filename = `response-${batchLogStamp()}.${ext}`;
+  downloadingResp = true;
+  try {
+    const path = await api.saveResponseFile(filename, lastBinary.base64);
+    showToast(`已保存到下载文件夹：${filename}（${formatBytes(lastBinary.size)}）`, 'success');
+  } catch (e) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+  } finally {
+    downloadingResp = false;
+  }
+}
+
 async function onCopyOutput() {
   if (lastResponseIsBinary && lastBinary) {
     const ok = await copyToClipboard(lastBinary.base64)
@@ -5758,7 +5981,7 @@ async function persistDraft(name: string, folderId: number | null = activeTab().
   const body =
     bodyType === 'form-data'
       ? JSON.stringify(collectFormFields())
-      : ($('body-input') as HTMLTextAreaElement).value
+      : collectEditorBody()
   const assertRules = collectAssertRules()
   const extracts = JSON.stringify(tab.extractRules)
   const asserts = JSON.stringify(assertRules)
@@ -6462,7 +6685,6 @@ function openAuthModal() {
 
       const refreshSignPreview = async () => {
         const cfg = readHmacFromControls()
-        const bodyEl = $('body-input') as HTMLTextAreaElement
         const bodyType = ($('body-type') as HTMLSelectElement).value
         const src: PayloadSource = {
           method: '',
@@ -6470,7 +6692,7 @@ function openAuthModal() {
           headers: [],
           params: kvRowsAll($('params-rows')),
           bodyType,
-          body: compactJsonBody(bodyType, bodyEl.value),
+          body: compactJsonBody(bodyType, collectEditorBody()),
           formFields: [],
         }
         const timestamp = cfg.useTimestamp ? Date.now().toString() : ''
@@ -6512,6 +6734,10 @@ function openAuthModal() {
         onPreview()
       })
       secretInput.addEventListener('input', onPreview)
+      const previewBodyEl = $('body-input') as HTMLTextAreaElement
+      if (previewBodyEl) previewBodyEl.addEventListener('input', onPreview)
+      const previewVarsEl = $('graphql-vars') as HTMLTextAreaElement | null
+      if (previewVarsEl) previewVarsEl.addEventListener('input', onPreview)
       algoSel.addEventListener('change', onPreview)
       appKeyInput.addEventListener('input', onPreview)
       apiNameInput.addEventListener('input', onPreview)
@@ -6525,9 +6751,6 @@ function openAuthModal() {
       timestampHeaderInput.addEventListener('input', onPreview)
       outputSel.addEventListener('change', onPreview)
       placementSel.addEventListener('change', onPreview)
-      const previewBodyEl = $('body-input') as HTMLTextAreaElement
-      previewBodyEl.addEventListener('input', onPreview)
-
       typeSel.addEventListener('change', toggleFields)
       toggleFields()
       void refreshSignPreview()
@@ -6535,6 +6758,8 @@ function openAuthModal() {
     onClose: () => {
       const previewBodyEl = $('body-input') as HTMLTextAreaElement
       if (previewBodyEl) previewBodyEl.removeEventListener('input', onPreview)
+      const previewVarsEl = $('graphql-vars') as HTMLTextAreaElement | null
+      if (previewVarsEl) previewVarsEl.removeEventListener('input', onPreview)
     },
     footer: (close) => [
       makeBtn('清除鉴权', 'btn-danger-soft', async () => {
@@ -6857,7 +7082,7 @@ function openHelpModal() {
           title: '快速上手',
           html: `<ul>
             <li>在顶部选择 <b>HTTP</b> / <b>WebSocket</b> / <b>SSE</b> 协议模式；HTTP 模式选择方法（GET / POST / PUT / DELETE 等）后点击 <b>发送</b>，发送过程中再点一次按钮会<b>取消请求</b>。</li>
-            <li>请求体支持 <code>raw</code>、<code>json</code>、<code>text</code>、<code>form-data</code>；form-data 选择本地文件后会以真正的 multipart 上传。</li>
+            <li>请求体支持 <code>raw</code>、<code>json</code>、<code>graphql</code>、<code>text</code>、<code>form-data</code>；GraphQL 填写查询与 Variables，按标准 <code>{ query, variables }</code> JSON 发送；form-data 选择本地文件后会以真正的 multipart 上传。</li>
             <li>点击「代码片段」可按本次实际发送的请求生成 cURL、JavaScript fetch/axios、Python requests、Go net/http 代码；环境变量与动态变量会替换为真实值，并支持一键复制。</li>
             <li><b>参数</b> 标签页与地址栏中的查询串双向联动，勾选/取消勾选可临时停用某一行；请求头同样支持逐行启停。</li>
             <li>请求区与响应区之间的横条可以<b>上下拖动</b>调整两块区域的高度，双击横条重置。</li>
@@ -6973,7 +7198,7 @@ request.url = request.url + '&from=script'
           html: `<ul>
             <li>顶部可同时打开多个请求标签页，支持横向滚动与滚轮滚动；重启软件后自动恢复上次的标签与草稿。</li>
             <li>在标签上右键可「关闭其他 / 关闭左侧 / 关闭右侧」。</li>
-            <li><b>WebSocket</b> 模式填写 <code>ws://</code> 或 <code>wss://</code> 地址后连接，连接成功可把请求体作为文本消息发送；<b>SSE</b> 模式填写 <code>http://</code> 或 <code>https://</code> 地址后订阅服务端推送，收发消息显示在响应区。</li>
+            <li><b>WebSocket</b> 模式填写 <code>ws://</code> 或 <code>wss://</code> 地址后连接，连接成功可把请求体作为文本消息发送，也可点「断开连接」主动关闭；<b>SSE</b> 模式填写 <code>http://</code> 或 <code>https://</code> 地址后订阅服务端推送，收发消息显示在响应区。</li>
             <li>快捷键：<code>Ctrl + T</code> 新建标签，<code>Ctrl + W</code> 关闭当前标签，<code>Ctrl + K</code> 打开搜索，<code>Ctrl + Enter</code> 发送/取消请求，<code>F1</code> 打开使用说明，<code>Esc</code> 关闭弹窗。</li>
           </ul>`,
         },
@@ -9190,6 +9415,7 @@ function applyParsedCurl(p: ParsedCurl) {
   tab.extractRules = []
   tab.assertRules = []
   tab.response = null
+  tab.lastRequest = null
   tab.assertResults = null
   tab.extractSummary = ''
   ;($('method') as HTMLSelectElement).value = p.method
@@ -10248,7 +10474,7 @@ function initTabs() {
   })
   document.querySelectorAll('.response-tabs button').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const tab = (btn as HTMLElement).dataset.rtab as 'body' | 'headers' | 'asserts'
+      const tab = (btn as HTMLElement).dataset.rtab as 'body' | 'request' | 'headers' | 'asserts'
       activateResponseTab(tab)
     })
   })
@@ -10408,6 +10634,8 @@ async function init() {
   })
   $('headers-rows').addEventListener('input', updateActiveTabDraft)
   $('body-input').addEventListener('input', updateActiveTabDraft)
+  const graphqlVarsEl = $('graphql-vars') as HTMLTextAreaElement | null
+  if (graphqlVarsEl) graphqlVarsEl.addEventListener('input', updateActiveTabDraft)
   $('form-rows').addEventListener('input', updateActiveTabDraft)
   const preScriptEl = document.getElementById('pre-script') as HTMLTextAreaElement | null
   if (preScriptEl) {
@@ -10455,12 +10683,14 @@ async function init() {
   })
 
   $('send').addEventListener('click', () => void onSend())
+  $('close-conn').addEventListener('click', onCloseConn)
   $('save').addEventListener('click', () => void onSave())
   $('fav-toggle').addEventListener('click', () => void onToggleFavorite())
   $('format-json').addEventListener('click', onFormatJson)
   $('code-snippet-btn').addEventListener('click', () => void openCodeSnippetsModal())
   $('copy-input').addEventListener('click', () => void onCopyInput())
   $('copy-output').addEventListener('click', () => void onCopyOutput())
+  $('download-resp').addEventListener('click', (e) => { e.preventDefault(); void onDownloadResponse() })
   $('save-example').addEventListener('click', () => void onSaveExample())
   $('open-examples').addEventListener('click', () => void openExamplesModal())
   $('diff-resp').addEventListener('click', () => void openDiffModal('current', ''))

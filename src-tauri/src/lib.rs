@@ -62,6 +62,7 @@ pub fn run() {
             commands::clear_cookies,
             commands::import_history,
             commands::export_backup_file,
+            commands::save_response_file,
             commands::reveal_in_folder,
             commands::send_request,
             commands::cancel_request,

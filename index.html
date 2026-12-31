@@ -140,6 +140,7 @@
             <button id="code-snippet-btn" class="btn-default" title="把当前 HTTP 请求转换为 cURL、fetch、axios、Python、Go 代码片段">代码片段</button>
             <button id="copy-input" class="btn-default" title="复制请求体（无请求体时复制参数/请求头）">复制入参</button>
             <button id="send" class="btn-primary">发送</button>
+            <button id="close-conn" class="btn-default hidden" type="button" title="断开当前 WebSocket 连接">断开连接</button>
             <button id="save" class="btn-default">保存</button>
             <button id="fav-toggle" class="btn-default">☆ 收藏</button>
           </div>
@@ -167,6 +168,7 @@
               <select id="body-type" class="body-type-select">
                 <option value="raw">raw</option>
                 <option value="json">json</option>
+                <option value="graphql">GraphQL</option>
                 <option value="text">text</option>
                 <option value="form-data">form-data</option>
               </select>
@@ -175,6 +177,10 @@
             <div class="body-editor">
               <pre id="body-highlight" class="body-highlight" aria-hidden="true"></pre>
               <textarea id="body-input" class="body-input" placeholder="请求体内容" spellcheck="false" wrap="soft"></textarea>
+            </div>
+            <div id="graphql-editor" class="graphql-editor hidden">
+              <div class="graphql-label">Variables（JSON，可选）</div>
+              <textarea id="graphql-vars" class="body-input graphql-vars" placeholder='{"id": "123"}' spellcheck="false" wrap="soft"></textarea>
             </div>
             <div id="form-editor" class="form-editor hidden">
               <div id="form-rows" class="kv-container"></div>
@@ -225,6 +231,7 @@
           </div>
           <div class="response-tabs">
             <button data-rtab="body" class="active">响应体</button>
+            <button data-rtab="request">请求体</button>
             <button data-rtab="headers">响应头</button>
             <button data-rtab="asserts">断言</button>
           </div>
@@ -232,6 +239,7 @@
             <pre id="resp-body" class="resp-body"></pre>
             <div id="resp-binary" class="resp-binary hidden"></div>
           </div>
+          <div id="resp-request" class="resp-request hidden"></div>
           <div id="resp-headers" class="resp-headers hidden"></div>
           <div id="resp-asserts" class="resp-asserts hidden"></div>
           <div id="conn-messages" class="conn-messages hidden"></div>

@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "restlite"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "dirs 5.0.1",
  "md5",

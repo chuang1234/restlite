@@ -22,10 +22,12 @@
 |---|---|
 | `RestLite_1.4.0_x64_en-US.msi` | Windows x64 MSI 安装包，用于应用内更新 |
 | `RestLite_1.4.0_x64_en-US.msi.sig` | MSI 更新包签名文件 |
+| `RestLite_1.4.0_x64-setup.exe` | 可选 NSIS 安装包 |
+| `RestLite_1.4.0_x64-setup.exe.sig` | NSIS 安装包签名文件 |
 | `latest.json` | Tauri 更新清单 |
 | `restlite.exe` | 便携可执行文件，可直接运行 |
 
-> 详细校验值（SHA256）见 [`docs/release-notes/1.4.0.md`](docs/release-notes/1.4.0.md)。本次未提供 NSIS 安装包（本机安全软件拦截中间目录）。
+> 详细校验值（SHA256）见 [`docs/release-notes/1.4.0.md`](docs/release-notes/1.4.0.md)。
 
 ## 历史版本
 
